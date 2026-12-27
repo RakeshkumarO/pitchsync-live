@@ -4,6 +4,9 @@
   "private": true,
   "description": "A real-time cricket match centre with live scores, predictions, chat and grounded match Q&A.",
   "type": "module",
+  "dependencies": {
+    "pg": "^8.16.3"
+  },
   "engines": {
     "node": ">=22.9.0"
   },

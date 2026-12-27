@@ -1,0 +1,175 @@
+import { mkdirSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import pg from "pg";
+
+const { Pool } = pg;
+
+const schema = `
+  CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    password_salt TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('fan', 'admin')),
+    created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS matches (
+    id TEXT PRIMARY KEY,
+    team_a TEXT NOT NULL,
+    team_b TEXT NOT NULL,
+    status TEXT NOT NULL,
+    current_innings INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS balls (
+    seq __SEQUENCE__ PRIMARY KEY,
+    match_id TEXT NOT NULL REFERENCES matches(id),
+    innings INTEGER NOT NULL,
+    over_number INTEGER NOT NULL,
+    ball_number INTEGER NOT NULL,
+    batter TEXT NOT NULL,
+    bowler TEXT NOT NULL,
+    runs INTEGER NOT NULL,
+    wickets INTEGER NOT NULL DEFAULT 0,
+    legal INTEGER NOT NULL,
+    event TEXT NOT NULL,
+    commentary TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS balls_match_seq ON balls(match_id, seq);
+  CREATE INDEX IF NOT EXISTS balls_innings_over ON balls(match_id, innings, over_number);
+  CREATE TABLE IF NOT EXISTS predictions (
+    id TEXT PRIMARY KEY,
+    match_id TEXT NOT NULL REFERENCES matches(id),
+    user_id TEXT NOT NULL REFERENCES users(id),
+    innings INTEGER NOT NULL,
+    over_number INTEGER NOT NULL,
+    bucket TEXT NOT NULL CHECK (bucket IN ('0-5', '6-10', '11+')),
+    points INTEGER NOT NULL DEFAULT 0,
+    scored INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    UNIQUE (match_id, user_id, innings, over_number)
+  );
+  CREATE TABLE IF NOT EXISTS chat_messages (
+    id TEXT PRIMARY KEY,
+    match_id TEXT NOT NULL REFERENCES matches(id),
+    user_id TEXT NOT NULL REFERENCES users(id),
+    user_name TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS external_score_snapshots (
+    match_id TEXT PRIMARY KEY REFERENCES matches(id),
+    source_match_id TEXT NOT NULL,
+    match_name TEXT NOT NULL,
+    match_format TEXT NOT NULL,
+    batting_team TEXT NOT NULL,
+    bowling_team TEXT NOT NULL,
+    current_innings INTEGER NOT NULL,
+    runs INTEGER NOT NULL,
+    wickets INTEGER NOT NULL,
+    legal_balls INTEGER NOT NULL,
+    run_rate REAL NOT NULL,
+    match_status TEXT NOT NULL,
+    innings_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS provider_sync_state (
+    provider TEXT PRIMARY KEY,
+    checked_at TEXT NOT NULL
+  );
+`;
+
+function postgresPlaceholders(sql) {
+  let index = 0;
+  return sql.replace(/\?/g, () => `$${++index}`);
+}
+
+class SQLiteStore {
+  constructor(path) {
+    if (path !== ":memory:") mkdirSync(dirname(resolve(path)), { recursive: true });
+    this.connection = new DatabaseSync(path);
+    this.connection.exec(`PRAGMA foreign_keys = ON; ${path === ":memory:" ? "" : "PRAGMA journal_mode = WAL;"}`);
+  }
+
+  async initialize() {
+    this.connection.exec(schema.replace("__SEQUENCE__", "INTEGER"));
+  }
+
+  async get(sql, values = []) {
+    return this.connection.prepare(sql).get(...values);
+  }
+
+  prepare(sql) {
+    return {
+      get: (...values) => this.get(sql, values),
+      all: (...values) => this.all(sql, values),
+      run: (...values) => this.run(sql, values)
+    };
+  }
+
+  async all(sql, values = []) {
+    return this.connection.prepare(sql).all(...values);
+  }
+
+  async run(sql, values = []) {
+    return this.connection.prepare(sql).run(...values);
+  }
+
+  async insertBall(sql, values) {
+    return this.run(sql, values);
+  }
+
+  async close() {
+    this.connection.close();
+  }
+}
+
+class PostgresStore {
+  constructor(connectionString) {
+    this.pool = new Pool({ connectionString });
+  }
+
+  async initialize() {
+    await this.pool.query(schema.replace("__SEQUENCE__", "BIGSERIAL"));
+  }
+
+  async get(sql, values = []) {
+    const result = await this.pool.query(postgresPlaceholders(sql), values);
+    return result.rows[0];
+  }
+
+  prepare(sql) {
+    return {
+      get: (...values) => this.get(sql, values),
+      all: (...values) => this.all(sql, values),
+      run: (...values) => this.run(sql, values)
+    };
+  }
+
+  async all(sql, values = []) {
+    const result = await this.pool.query(postgresPlaceholders(sql), values);
+    return result.rows;
+  }
+
+  async run(sql, values = []) {
+    return this.pool.query(postgresPlaceholders(sql), values);
+  }
+
+  async insertBall(sql, values) {
+    const result = await this.pool.query(`${postgresPlaceholders(sql)} RETURNING seq`, values);
+    return { lastInsertRowid: Number(result.rows[0].seq) };
+  }
+
+  async close() {
+    await this.pool.end();
+  }
+}
+
+export function createDatabase({ databaseUrl, dbPath }) {
+  if (databaseUrl) return new PostgresStore(databaseUrl);
+  if (!dbPath) throw new Error("Set DATABASE_URL for PostgreSQL or DB_PATH for local SQLite.");
+  return new SQLiteStore(dbPath);
+}

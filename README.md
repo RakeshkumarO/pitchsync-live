@@ -4,13 +4,15 @@ A live cricket match centre with an always-running demo innings, a reconnectable
 
 ## Run locally
 
-Requires Node.js 22.9 or newer. The app uses Node's built-in SQLite module and has no npm dependencies. `npm start` automatically loads settings from a local `.env` file.
+Requires Node.js 22.9 or newer. `npm install` installs the PostgreSQL driver; local development uses Node's built-in SQLite module. `npm start` automatically loads settings from a local `.env` file.
 
 ```powershell
 npm start
 ```
 
 Open <http://localhost:3000>. The `demo` match starts automatically and simulates a delivery every two seconds. Match state is stored in `data/krikbuzz.sqlite` by default; set `DB_PATH` to choose another SQLite file.
+
+For persistent hosted storage, set `DATABASE_URL` to a PostgreSQL connection string (for example, a Supabase pooler connection string). When `DATABASE_URL` is set, the app uses PostgreSQL; otherwise it uses SQLite. Configure `DATABASE_URL` as a private environment variable in the host and never commit it. On Render, use a PostgreSQL service with a persistent database rather than relying on the web service's local filesystem.
 
 Set `JWT_SECRET` to a long, private value for stable signed-in sessions across restarts. Configure an administrator when starting the server:
 
@@ -22,7 +24,7 @@ npm start
 
 New signups always receive the `fan` role. The configured admin account can use the protected demo-delivery endpoint.
 
-When `CRICKET_API_KEY` is set, the app uses CricAPI's `currentMatches` endpoint instead of the simulator and polls every 20 minutes by default (`CRICKET_POLL_INTERVAL_MS`). The free score snapshot feed does not provide delivery-by-delivery data, so the live match centre displays score snapshots and disables over predictions in this mode. CricAPI documents a 100-request/day free quota and score updates within about a minute; this app's conservative 20-minute polling interval stays below that quota for one running server. Keep `.env` private and never commit API keys.
+When `CRICKET_API_KEY` is set, the app uses CricAPI's `currentMatches` endpoint instead of the simulator. It fetches a snapshot when the match list is requested if the saved snapshot is stale, and keeps polling at the configured interval (`CRICKET_POLL_INTERVAL_MS`, default 20 minutes) only while a WebSocket viewer is connected. The free score snapshot feed does not provide delivery-by-delivery data, so the live match centre displays score snapshots and disables over predictions in this mode. Keep `.env` private and never commit API keys.
 
 ## Optional Gemini integration
 

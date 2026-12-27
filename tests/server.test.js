@@ -31,6 +31,7 @@ before(async () => {
     adminEmail: "admin@example.test",
     adminPassword: "admin-password-123"
   });
+  await app.ready;
   await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
   baseUrl = `http://127.0.0.1:${app.server.address().port}`;
   adminToken = (await request("/api/auth/login", {
@@ -42,7 +43,7 @@ before(async () => {
 
 after(async () => {
   await new Promise((resolve) => app.server.close(resolve));
-  app.close();
+  await app.close();
 });
 
 test("health and auth contract return expected shapes and roles", async () => {
@@ -107,7 +108,7 @@ test("fans can predict once before an over, and completed predictions score", as
   });
   assert.equal(locked.status, 409);
 
-  for (let index = 0; index < 40; index += 1) app.simulateBall("demo");
+  for (let index = 0; index < 40; index += 1) await app.simulateBall("demo");
   const board = await request("/api/matches/demo/leaderboard");
   assert.equal(board.status, 200);
   assert.equal(board.body.leaderboard[0].name, "Boundary Fan");
@@ -197,13 +198,17 @@ test("websocket reconnect replays missing balls in sequence order", async () => 
 });
 
 test("CricAPI score snapshots update the real scoreboard without inventing delivery data", async () => {
+  let fetchCount = 0;
+  let signalFirstFetch;
+  const firstFetchStarted = new Promise((resolve) => { signalFirstFetch = resolve; });
   const cricketApp = createApp({
     dbPath: ":memory:",
     autoSimulator: false,
-    autoCricketSync: false,
     cricketApiKey: "test-cricket-key",
     cricketApiUrl: "https://example.test/v1/currentMatches",
     fetchImpl: async (input) => {
+      fetchCount += 1;
+      signalFirstFetch();
       const url = new URL(input);
       assert.equal(url.searchParams.get("apikey"), "test-cricket-key");
       return new Response(JSON.stringify({
@@ -220,9 +225,21 @@ test("CricAPI score snapshots update the real scoreboard without inventing deliv
       }), { status: 200, headers: { "content-type": "application/json" } });
     }
   });
+  await cricketApp.ready;
   await new Promise((resolve) => cricketApp.server.listen(0, "127.0.0.1", resolve));
   try {
-    await cricketApp.syncCricketSnapshot();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(fetchCount, 0, "CricAPI should not be polled without a viewer");
+    const ws = new WebSocket(`ws://127.0.0.1:${cricketApp.server.address().port}/ws?matchId=demo&since=0`);
+    let timeout;
+    await Promise.race([
+      firstFetchStarted,
+      new Promise((_, reject) => {
+        timeout = setTimeout(() => reject(new Error("Viewer-triggered CricAPI sync timed out.")), 3000);
+      })
+    ]);
+    clearTimeout(timeout);
+    ws.close();
     const url = `http://127.0.0.1:${cricketApp.server.address().port}`;
     const response = await fetch(`${url}/api/matches`);
     const { matches } = await response.json();
@@ -252,6 +269,6 @@ test("CricAPI score snapshots update the real scoreboard without inventing deliv
     assert.equal(prediction.status, 409);
   } finally {
     await new Promise((resolve) => cricketApp.server.close(resolve));
-    cricketApp.close();
+    await cricketApp.close();
   }
 });
