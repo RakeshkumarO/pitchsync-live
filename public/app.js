@@ -1,0 +1,517 @@
+let matchId = "demo";
+const tokenKey = "krikbuzz.token";
+const userKey = "krikbuzz.user";
+const state = {
+  token: localStorage.getItem(tokenKey),
+  user: readStoredUser(),
+  socket: null,
+  socketRetry: null,
+  balls: [],
+  chatMessageIds: new Set(),
+  scoreSnapshotOnly: false,
+  noMatchAvailable: false,
+  matchName: "",
+  selectedBucket: null,
+  currentOver: 1,
+  currentInnings: 1,
+  authMode: "login"
+};
+
+const $ = (selector, scope = document) => scope.querySelector(selector);
+const $$ = (selector, scope = document) => [...scope.querySelectorAll(selector)];
+
+function readStoredUser() {
+  try {
+    return JSON.parse(localStorage.getItem(userKey) || "null");
+  } catch {
+    return null;
+  }
+}
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (character) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
+  })[character]);
+}
+
+function toast(message, error = false) {
+  const element = $("#toast");
+  element.textContent = message;
+  element.classList.toggle("error", error);
+  element.classList.remove("hidden");
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => element.classList.add("hidden"), 3200);
+}
+
+async function api(path, options = {}) {
+  const headers = { "content-type": "application/json", ...options.headers };
+  if (state.token) headers.authorization = `Bearer ${state.token}`;
+  const response = await fetch(path, { ...options, headers });
+  let result;
+  try {
+    result = await response.json();
+  } catch {
+    throw new Error("The server returned an invalid response.");
+  }
+  if (!response.ok) {
+    if (response.status === 401 && state.token) signOut(false);
+    throw new Error(result.error || `Request failed (${response.status}).`);
+  }
+  return result;
+}
+
+function setConnection(connected) {
+  const label = $("#connection-label");
+  label.textContent = connected ? "LIVE CONNECTION" : "RECONNECTING";
+  label.parentElement.classList.toggle("offline", !connected);
+}
+
+function saveSession(token, user) {
+  state.token = token;
+  state.user = user;
+  localStorage.setItem(tokenKey, token);
+  localStorage.setItem(userKey, JSON.stringify(user));
+  renderUser();
+}
+
+function renderUser() {
+  const signedIn = Boolean(state.token && state.user);
+  $("#auth-open").classList.toggle("hidden", signedIn);
+  $("#user-menu").classList.toggle("hidden", !signedIn);
+  if (signedIn) {
+    $("#user-name").textContent = state.user.name;
+    $("#user-avatar").textContent = state.user.name.trim().slice(0, 1).toUpperCase();
+  }
+  $("#chat-hint").textContent = signedIn
+    ? "Keep it about the cricket · 5 messages / 10 sec"
+    : "Sign in to join the conversation · 5 messages / 10 sec";
+  $("#admin-card").classList.toggle("hidden", state.user?.role !== "admin");
+  const predictionMessage = $("#prediction-message");
+  if (!state.user) predictionMessage.textContent = "Sign in to make your prediction.";
+  else if (!state.selectedBucket) predictionMessage.textContent = "Make your call before the first ball.";
+  updatePredictionLock();
+}
+
+function signOut(showToast = true) {
+  state.token = null;
+  state.user = null;
+  localStorage.removeItem(tokenKey);
+  localStorage.removeItem(userKey);
+  renderUser();
+  if (showToast) toast("You’re signed out.");
+}
+
+function formatBall(ball) {
+  const eventLabel = ball.event === "wicket"
+    ? "WICKET"
+    : ball.event === "wide"
+      ? "WIDE"
+      : ball.event === "no-ball"
+        ? "NO BALL"
+        : ball.event === "four"
+          ? "FOUR"
+          : ball.event === "six"
+            ? "SIX"
+            : ball.runs === 0
+              ? "DOT BALL"
+              : `${ball.runs} ${ball.runs === 1 ? "RUN" : "RUNS"}`;
+  const isHighlight = ball.event === "four" || ball.event === "six";
+  const resultClass = ball.event === "wicket" ? "out" : isHighlight ? "highlight" : "";
+  const result = ball.event === "wicket" ? "OUT" : ball.event === "wide" ? "Wd" : ball.event === "no-ball" ? "Nb" : ball.runs;
+  const mark = ball.event === "wicket" ? "✕" : ball.event === "six" ? "6" : ball.event === "four" ? "4" : "•";
+  return `<article class="delivery-row" data-seq="${ball.seq}">
+    <div class="delivery-over">${ball.over_number}.${ball.ball_number}</div>
+    <div class="delivery-copy">
+      <div class="delivery-event"><span class="event-mark">${mark}</span>${eventLabel} <span>·</span> ${escapeHtml(ball.batter)}</div>
+      <div class="delivery-commentary">${escapeHtml(ball.commentary || "Commentary is on its way…")}</div>
+    </div>
+    <div class="delivery-runs ${resultClass}">${result}</div>
+  </article>`;
+}
+
+function renderBallFeed() {
+  const feed = $("#ball-feed");
+  if (!state.balls.length) {
+    const message = state.noMatchAvailable
+      ? "No match is currently available. The app will check again shortly."
+      : state.scoreSnapshotOnly
+        ? "This API plan provides score snapshots, not ball-by-ball deliveries."
+        : "Setting the field. First delivery is coming up.";
+    feed.innerHTML = `<div class="empty-state"><span class="empty-ball">●</span><span>${message}</span></div>`;
+    $("#feed-label").textContent = state.noMatchAvailable ? "NO MATCH AVAILABLE" : state.scoreSnapshotOnly ? "SNAPSHOT FEED" : "WAITING FOR FIRST BALL";
+    $("#over-strip").classList.add("hidden");
+    return;
+  }
+  feed.innerHTML = state.balls.slice(0, 12).map(formatBall).join("");
+  const latest = state.balls[0];
+  $("#feed-label").textContent = `${state.balls.length} DELIVER${state.balls.length === 1 ? "Y" : "IES"}`;
+  renderOverStrip(latest.over_number, latest.innings);
+}
+
+function renderOverStrip(over, innings) {
+  const element = $("#over-strip");
+  const balls = state.balls.filter((ball) => ball.over_number === over && ball.innings === innings).slice().reverse();
+  if (!balls.length) {
+    element.classList.add("hidden");
+    return;
+  }
+  element.classList.remove("hidden");
+  const chips = balls.map((ball) => {
+    const cls = ball.event === "wicket" ? "wicket" : ball.event === "four" || ball.event === "six" ? "boundary" : !ball.legal ? "extra" : "";
+    const text = ball.event === "wicket" ? "W" : ball.event === "wide" ? "Wd" : ball.event === "no-ball" ? "Nb" : ball.runs;
+    return `<span class="ball-chip ${cls}" title="${escapeHtml(ball.event)}">${text}</span>`;
+  }).join("");
+  element.innerHTML = `<span class="over-label">OVER ${over}</span>${chips}`;
+}
+
+function applyScore(match) {
+  const { score, teams: matchTeams, currentInnings } = match;
+  state.scoreSnapshotOnly = match.dataMode === "score-snapshot";
+  state.noMatchAvailable = false;
+  state.matchName = match.name || `${matchTeams[0]} vs ${matchTeams[1]}`;
+  state.currentInnings = currentInnings;
+  state.currentOver = Math.floor(score.legalBalls / 6) + 1;
+  const battingName = match.battingTeam || matchTeams[(currentInnings - 1) % 2];
+  const bowlingName = match.bowlingTeam || matchTeams[currentInnings % 2];
+  const statusLabel = match.status === "live" ? "LIVE NOW" : match.status === "completed" ? "MATCH COMPLETE" : "UPCOMING";
+  $(".live-pill").innerHTML = `<span></span> ${statusLabel}`;
+  $("#match-format").textContent = match.format || "CRICKET";
+  $("#match-name").textContent = state.scoreSnapshotOnly ? state.matchName : "DEMO MATCH";
+  $("#score-source-label").textContent = state.scoreSnapshotOnly ? "SCORE SNAPSHOTS" : "BALL BY BALL";
+  $("#batting-team").textContent = battingName.toUpperCase();
+  $("#bowling-team").textContent = bowlingName.toUpperCase();
+  $(".team-home .team-crest span").textContent = battingName.slice(0, 2).toUpperCase();
+  $(".team-away .team-crest span").textContent = bowlingName.slice(0, 2).toUpperCase();
+  $("#score-value").innerHTML = `${score.runs}<span>/${score.wickets}</span>`;
+  $("#overs-value").textContent = score.overs;
+  $("#run-rate").textContent = Number(score.runRate).toFixed(2);
+  $("#innings-label").innerHTML = `${ordinal(currentInnings)} INNINGS <span>·</span> ${escapeHtml(battingName).toUpperCase()}`;
+  $("#live-summary").textContent = score.legalBalls
+    ? `${score.wickets} wicket${score.wickets === 1 ? "" : "s"} down after ${score.overs} overs`
+    : "The match is underway";
+  $("#target-note").textContent = state.scoreSnapshotOnly
+    ? `Snapshot updated ${new Date(match.lastUpdated).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
+    : currentInnings > 1 ? "Second innings · chase is on." : "A fresh innings. Every run counts.";
+  if (state.scoreSnapshotOnly) renderBallFeed();
+  $("#prediction-over").textContent = state.currentOver;
+  updatePredictionLock();
+}
+
+function ordinal(value) {
+  if (value % 100 >= 11 && value % 100 <= 13) return `${value}TH`;
+  return `${value}${({ 1: "ST", 2: "ND", 3: "RD" })[value % 10] || "TH"}`;
+}
+
+function updatePredictionLock() {
+  const locked = state.balls.some((ball) => ball.innings === state.currentInnings && ball.over_number === state.currentOver);
+  const options = $$(".bucket-button");
+  for (const option of options) option.disabled = state.scoreSnapshotOnly || locked || !state.user;
+  $("#prediction-submit").disabled = state.scoreSnapshotOnly || locked || !state.user || !state.selectedBucket;
+  $("#prediction-lock").textContent = state.scoreSnapshotOnly ? "BALL DATA REQUIRED" : locked ? "OVER IN PROGRESS" : "LOCKS AT FIRST BALL";
+  if (state.scoreSnapshotOnly) $("#prediction-message").textContent = "Predictions need ball-by-ball data; this API plan only supplies score snapshots.";
+  else if (locked) $("#prediction-message").textContent = "This over has started. Next call is yours.";
+}
+
+function addBall(ball) {
+  if (state.balls.some((current) => current.seq === ball.seq)) return;
+  const previousInnings = state.currentInnings;
+  state.balls.unshift(ball);
+  state.balls.sort((left, right) => right.seq - left.seq);
+  state.balls = state.balls.slice(0, 60);
+  renderBallFeed();
+  if (ball.innings !== previousInnings) state.selectedBucket = null;
+  void refreshMatch();
+  void refreshLeaderboard();
+  if (ball.event === "wicket") toast(`Wicket! ${ball.batter} is out.`);
+}
+
+function handleSocketMessage(event) {
+  let message;
+  try {
+    message = JSON.parse(event.data);
+  } catch {
+    return;
+  }
+  if (message.type === "ball") addBall(message);
+  if (message.type === "score") void refreshMatch();
+  if (message.type === "commentary") {
+    const row = $(`.delivery-row[data-seq="${message.seq}"] .delivery-commentary`);
+    if (row) row.textContent = message.commentary;
+  }
+  if (message.type === "chat") addChatMessage(message.message);
+}
+
+function connectSocket(lastSeq) {
+  if (state.socket) state.socket.close();
+  const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  const socket = new WebSocket(`${protocol}//${location.host}/ws?matchId=${encodeURIComponent(matchId)}&since=${lastSeq}`);
+  state.socket = socket;
+  socket.addEventListener("open", () => setConnection(true));
+  socket.addEventListener("message", handleSocketMessage);
+  socket.addEventListener("close", () => {
+    setConnection(false);
+    clearTimeout(state.socketRetry);
+    state.socketRetry = setTimeout(() => connectSocket(state.balls[0]?.seq || lastSeq), 1500);
+  });
+  socket.addEventListener("error", () => socket.close());
+}
+
+async function refreshMatch() {
+  try {
+    const { matches } = await api("/api/matches");
+    const match = matches.find((item) => item.id === matchId);
+    if (match) applyScore(match);
+    else if (matches[0] && matches[0].id !== matchId) await loadBalls();
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function loadBalls() {
+  try {
+    const { matches } = await api("/api/matches");
+    const match = matches[0];
+    if (!match) {
+      state.balls = [];
+      state.scoreSnapshotOnly = false;
+      state.noMatchAvailable = true;
+      renderBallFeed();
+      $("#score-value").innerHTML = "—<span>/—</span>";
+      $("#overs-value").textContent = "0.0";
+      $("#run-rate").textContent = "0.00";
+      $("#live-summary").textContent = "No current match is available from the score provider.";
+      setConnection(false);
+      setTimeout(loadBalls, 60_000);
+      return;
+    }
+    const changedMatch = match.id !== matchId;
+    if (changedMatch) {
+      if (state.socket) state.socket.close();
+      state.balls = [];
+      state.selectedBucket = null;
+      state.chatMessageIds.clear();
+      $("#chat-window").innerHTML = '<div class="chat-welcome">Keep it about the cricket. Be kind, be a fan.</div>';
+      matchId = match.id;
+    }
+    applyScore(match);
+    const { balls } = await api(`/api/matches/${matchId}/balls?since=0`);
+    state.balls = balls.sort((a, b) => b.seq - a.seq).slice(0, 60);
+    renderBallFeed();
+    connectSocket(state.balls[0]?.seq || 0);
+    void refreshLeaderboard();
+    void loadChatHistory();
+  } catch (error) {
+    setConnection(false);
+    toast(error.message, true);
+    setTimeout(loadBalls, 2500);
+  }
+}
+
+async function refreshLeaderboard() {
+  try {
+    const { leaderboard } = await api(`/api/matches/${matchId}/leaderboard`);
+    const list = $("#leaderboard-list");
+    if (!leaderboard.length) {
+      list.innerHTML = '<div class="leaderboard-empty">No points yet. Make the first call.</div>';
+      return;
+    }
+    list.innerHTML = leaderboard.map((row) => `
+      <div class="leaderboard-row">
+        <span class="rank-number ${row.rank === 1 ? "first" : ""}">${String(row.rank).padStart(2, "0")}</span>
+        <span class="rank-name">${escapeHtml(row.name)}</span>
+        <span class="rank-points">${row.points}<small>PTS</small></span>
+      </div>`).join("");
+  } catch (error) {
+    $("#leaderboard-list").innerHTML = `<div class="leaderboard-empty">${escapeHtml(error.message)}</div>`;
+  }
+}
+
+function addChatMessage(message) {
+  if (state.chatMessageIds.has(message.id)) return;
+  state.chatMessageIds.add(message.id);
+  const chat = $("#chat-window");
+  const welcome = $(".chat-welcome", chat);
+  if (welcome) welcome.remove();
+  const element = document.createElement("article");
+  element.className = "chat-message";
+  const time = new Date(message.createdAt);
+  element.innerHTML = `<div class="chat-message-top"><strong>${escapeHtml(message.name)}</strong><time>${time.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time></div><p></p>`;
+  $("p", element).textContent = message.text;
+  chat.append(element);
+  chat.scrollTop = chat.scrollHeight;
+}
+
+async function loadChatHistory() {
+  try {
+    const { messages } = await api(`/api/matches/${matchId}/chat`);
+    messages.forEach(addChatMessage);
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+function openAuth(mode = "login") {
+  setAuthMode(mode);
+  $("#auth-dialog").showModal();
+}
+
+function setAuthMode(mode) {
+  state.authMode = mode;
+  $$(".auth-switch-button").forEach((button) => {
+    const active = button.dataset.authMode === mode;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-selected", String(active));
+  });
+  const signup = mode === "signup";
+  $("#auth-name-field").classList.toggle("hidden", !signup);
+  $("input", $("#auth-name-field")).required = signup;
+  $("input[name=password]", $("#auth-form")).autocomplete = signup ? "new-password" : "current-password";
+  $("#auth-title").innerHTML = signup ? "Join the <em>stands.</em>" : "Get in the <em>game.</em>";
+  $("#auth-description").textContent = signup
+    ? "Create your fan account to predict, chat and climb the leaderboard."
+    : "Sign in to predict, chat and climb the leaderboard.";
+  $("#auth-submit").innerHTML = `${signup ? "Create account" : "Sign in"} <span>→</span>`;
+  $("#auth-error").classList.add("hidden");
+}
+
+$("#auth-open").addEventListener("click", () => openAuth());
+$("#logout-button").addEventListener("click", () => signOut());
+$$(".auth-switch-button").forEach((button) => button.addEventListener("click", () => setAuthMode(button.dataset.authMode)));
+$("#auth-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = new FormData(event.currentTarget);
+  const payload = { email: form.get("email"), password: form.get("password") };
+  if (state.authMode === "signup") payload.name = form.get("name");
+  const endpoint = state.authMode === "signup" ? "/api/auth/signup" : "/api/auth/login";
+  const submit = $("#auth-submit");
+  submit.disabled = true;
+  try {
+    const result = await api(endpoint, { method: "POST", body: JSON.stringify(payload), headers: {} });
+    saveSession(result.token, result.user);
+    $("#auth-dialog").close();
+    event.currentTarget.reset();
+    toast(`Welcome to the stands, ${result.user.name}.`);
+    await refreshLeaderboard();
+  } catch (error) {
+    $("#auth-error").textContent = error.message;
+    $("#auth-error").classList.remove("hidden");
+  } finally {
+    submit.disabled = false;
+  }
+});
+
+$$(".fan-tab").forEach((tab) => tab.addEventListener("click", () => {
+  $$(".fan-tab").forEach((button) => {
+    const active = button === tab;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-selected", String(active));
+  });
+  $$(".tab-panel").forEach((panel) => panel.classList.toggle("hidden", panel.id !== tab.dataset.panel));
+  if (tab.dataset.panel === "leaderboard-panel") void refreshLeaderboard();
+}));
+
+$$(".bucket-button").forEach((button) => button.addEventListener("click", () => {
+  if (!state.user) {
+    openAuth();
+    return;
+  }
+  if (button.disabled) return;
+  state.selectedBucket = button.dataset.bucket;
+  $$(".bucket-button").forEach((option) => option.classList.toggle("selected", option === button));
+  $("#prediction-message").textContent = `You’re calling ${button.dataset.bucket} runs this over.`;
+  $("#prediction-submit").disabled = false;
+}));
+
+$("#prediction-submit").addEventListener("click", async () => {
+  if (!state.user) return openAuth();
+  if (!state.selectedBucket) return toast("Choose a run range first.", true);
+  try {
+    await api(`/api/matches/${matchId}/predictions`, {
+      method: "POST",
+      body: JSON.stringify({ innings: state.currentInnings, over: state.currentOver, bucket: state.selectedBucket })
+    });
+    $("#prediction-message").textContent = `Locked in: ${state.selectedBucket} runs for over ${state.currentOver}.`;
+    $("#prediction-submit").disabled = true;
+    $$(".bucket-button").forEach((button) => { button.disabled = true; });
+    toast("Prediction locked. Let’s see what the over brings.");
+  } catch (error) {
+    toast(error.message, true);
+  }
+});
+
+$("#chat-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!state.user) return openAuth();
+  const input = $("#chat-input");
+  const text = input.value.trim();
+  if (!text) return;
+  const submit = $("button", event.currentTarget);
+  submit.disabled = true;
+  try {
+    const { message } = await api(`/api/matches/${matchId}/chat`, {
+      method: "POST",
+      body: JSON.stringify({ text })
+    });
+    addChatMessage(message);
+    input.value = "";
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    submit.disabled = false;
+  }
+});
+
+async function askQuestion(question) {
+  if (!state.user) {
+    openAuth();
+    return;
+  }
+  const answer = $("#ask-answer");
+  answer.textContent = "Checking the scorebook…";
+  answer.classList.remove("hidden");
+  try {
+    const result = await api(`/api/matches/${matchId}/ask`, {
+      method: "POST",
+      body: JSON.stringify({ question })
+    });
+    answer.textContent = result.answer;
+  } catch (error) {
+    answer.textContent = error.message;
+    answer.classList.add("error");
+  }
+}
+
+$("#ask-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const input = $("#ask-input");
+  const question = input.value.trim();
+  if (!question) return;
+  await askQuestion(question);
+  input.value = "";
+});
+$$(".suggestion").forEach((button) => button.addEventListener("click", () => {
+  const question = button.textContent.replace("↗", "").trim();
+  $("#ask-input").value = question;
+  void askQuestion(question);
+}));
+
+$("#simulate-button").addEventListener("click", async () => {
+  try {
+    await api(`/api/matches/${matchId}/simulate`, { method: "POST", body: "{}" });
+  } catch (error) {
+    toast(error.message, true);
+  }
+});
+
+$("#share-button").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(location.href);
+    toast("Match link copied.");
+  } catch {
+    toast("Copy this match URL from your browser.", true);
+  }
+});
+
+renderUser();
+void loadBalls();
+setInterval(() => void refreshMatch(), 60_000);

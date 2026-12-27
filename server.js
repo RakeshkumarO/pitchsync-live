@@ -1,0 +1,1000 @@
+import { createHmac, createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { createServer } from "node:http";
+import { mkdirSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { dirname, extname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { DatabaseSync } from "node:sqlite";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const publicDir = join(here, "public");
+const demoId = "demo";
+const buckets = ["0-5", "6-10", "11+"];
+const teams = [
+  { name: "India", players: ["R. Sharma", "S. Gill", "V. Kohli", "S. Iyer", "K. Rahul", "H. Pandya", "R. Jadeja"] },
+  { name: "Australia", players: ["D. Warner", "T. Head", "S. Smith", "M. Labuschagne", "G. Maxwell", "A. Carey", "P. Cummins"] }
+];
+const mimeTypes = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8"
+};
+const wsGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function json(res, status, data) {
+  res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+  res.end(JSON.stringify(data));
+}
+
+function readJson(req) {
+  return new Promise((resolveBody, reject) => {
+    let body = "";
+    req.on("data", (chunk) => {
+      body += chunk;
+      if (body.length > 1_000_000) {
+        reject(new HttpError(413, "Request body is too large."));
+        req.destroy();
+      }
+    });
+    req.on("end", () => {
+      try {
+        resolveBody(body ? JSON.parse(body) : {});
+      } catch {
+        reject(new HttpError(400, "Request body must be valid JSON."));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function safeUser(user) {
+  return { id: user.id, email: user.email, name: user.name, role: user.role };
+}
+
+function passwordRecord(password, salt = randomBytes(16).toString("hex")) {
+  return { salt, hash: scryptSync(password, salt, 64).toString("hex") };
+}
+
+function validatePassword(password) {
+  if (typeof password !== "string" || password.length < 8 || password.length > 200) {
+    throw new HttpError(400, "Password must be between 8 and 200 characters.");
+  }
+}
+
+function signToken(user, secret) {
+  const payload = Buffer.from(JSON.stringify({
+    sub: user.id,
+    exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 7
+  })).toString("base64url");
+  const signature = createHmac("sha256", secret).update(payload).digest("base64url");
+  return `${payload}.${signature}`;
+}
+
+function verifyToken(token, secret) {
+  if (typeof token !== "string") return null;
+  const [payload, signature] = token.split(".");
+  if (!payload || !signature) return null;
+  const expected = createHmac("sha256", secret).update(payload).digest();
+  let actual;
+  try {
+    actual = Buffer.from(signature, "base64url");
+  } catch {
+    return null;
+  }
+  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null;
+  try {
+    const decoded = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (!decoded.sub || decoded.exp <= Math.floor(Date.now() / 1000)) return null;
+    return decoded.sub;
+  } catch {
+    return null;
+  }
+}
+
+function legalOvers(legalBalls) {
+  return `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`;
+}
+
+function makeBucket(runs) {
+  if (runs <= 5) return "0-5";
+  if (runs <= 10) return "6-10";
+  return "11+";
+}
+
+function fallbackCommentary(ball) {
+  if (ball.event === "wicket") return `WICKET! ${ball.batter} is gone — ${ball.bowler} breaks through.`;
+  if (ball.event === "six") return `SIX! ${ball.batter} sends it over the rope. ${ball.runs} from the delivery.`;
+  if (ball.event === "four") return `FOUR! ${ball.batter} finds the boundary with a crisp strike.`;
+  if (ball.event === "wide") return `Wide down the leg side. One extra run for ${ball.innings === 1 ? teams[0].name : teams[1].name}.`;
+  if (ball.runs === 0) return `${ball.bowler} keeps it tight — no run for ${ball.batter}.`;
+  return `${ball.batter} works it away for ${ball.runs}. The innings keeps moving.`;
+}
+
+function createDatabase(dbPath) {
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    PRAGMA foreign_keys = ON;
+    ${dbPath === ":memory:" ? "" : "PRAGMA journal_mode = WAL;"}
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      email TEXT NOT NULL UNIQUE,
+      password_salt TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      name TEXT NOT NULL,
+      role TEXT NOT NULL CHECK (role IN ('fan', 'admin')),
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS matches (
+      id TEXT PRIMARY KEY,
+      team_a TEXT NOT NULL,
+      team_b TEXT NOT NULL,
+      status TEXT NOT NULL,
+      current_innings INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS balls (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      match_id TEXT NOT NULL REFERENCES matches(id),
+      innings INTEGER NOT NULL,
+      over_number INTEGER NOT NULL,
+      ball_number INTEGER NOT NULL,
+      batter TEXT NOT NULL,
+      bowler TEXT NOT NULL,
+      runs INTEGER NOT NULL,
+      wickets INTEGER NOT NULL DEFAULT 0,
+      legal INTEGER NOT NULL,
+      event TEXT NOT NULL,
+      commentary TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS balls_match_seq ON balls(match_id, seq);
+    CREATE INDEX IF NOT EXISTS balls_innings_over ON balls(match_id, innings, over_number);
+    CREATE TABLE IF NOT EXISTS predictions (
+      id TEXT PRIMARY KEY,
+      match_id TEXT NOT NULL REFERENCES matches(id),
+      user_id TEXT NOT NULL REFERENCES users(id),
+      innings INTEGER NOT NULL,
+      over_number INTEGER NOT NULL,
+      bucket TEXT NOT NULL CHECK (bucket IN ('0-5', '6-10', '11+')),
+      points INTEGER NOT NULL DEFAULT 0,
+      scored INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      UNIQUE (match_id, user_id, innings, over_number)
+    );
+    CREATE TABLE IF NOT EXISTS chat_messages (
+      id TEXT PRIMARY KEY,
+      match_id TEXT NOT NULL REFERENCES matches(id),
+      user_id TEXT NOT NULL REFERENCES users(id),
+      user_name TEXT NOT NULL,
+      text TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS external_score_snapshots (
+      match_id TEXT PRIMARY KEY REFERENCES matches(id),
+      source_match_id TEXT NOT NULL,
+      match_name TEXT NOT NULL,
+      match_format TEXT NOT NULL,
+      batting_team TEXT NOT NULL,
+      bowling_team TEXT NOT NULL,
+      current_innings INTEGER NOT NULL,
+      runs INTEGER NOT NULL,
+      wickets INTEGER NOT NULL,
+      legal_balls INTEGER NOT NULL,
+      run_rate REAL NOT NULL,
+      match_status TEXT NOT NULL,
+      innings_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+  `);
+  db.prepare(`
+    INSERT OR IGNORE INTO matches (id, team_a, team_b, status, current_innings, created_at)
+    VALUES (?, ?, ?, 'live', 1, ?)
+  `).run(demoId, teams[0].name, teams[1].name, new Date().toISOString());
+  return db;
+}
+
+function getUserById(db, id) {
+  return db.prepare("SELECT id, email, name, role FROM users WHERE id = ?").get(id);
+}
+
+function inningsStats(db, matchId, innings) {
+  return db.prepare(`
+    SELECT COALESCE(SUM(runs), 0) AS runs,
+           COALESCE(SUM(wickets), 0) AS wickets,
+           COALESCE(SUM(legal), 0) AS legal_balls
+    FROM balls WHERE match_id = ? AND innings = ?
+  `).get(matchId, innings);
+}
+
+function inningsScore(db, matchId, innings) {
+  const stats = inningsStats(db, matchId, innings);
+  return {
+    innings,
+    runs: stats.runs,
+    wickets: stats.wickets,
+    legalBalls: stats.legal_balls,
+    overs: legalOvers(stats.legal_balls),
+    runRate: stats.legal_balls ? Number((stats.runs * 6 / stats.legal_balls).toFixed(2)) : 0
+  };
+}
+
+function oversToLegalBalls(value) {
+  const match = String(value ?? "0").match(/^(\d+)(?:\.(\d))?$/);
+  if (!match) throw new Error("CricAPI returned an invalid overs value.");
+  const completedOvers = Number(match[1]);
+  const ballsInOver = Number(match[2] || 0);
+  if (ballsInOver > 5) throw new Error("CricAPI returned an invalid balls-in-over value.");
+  return completedOvers * 6 + ballsInOver;
+}
+
+function normalizeExternalMatch(match) {
+  if (!match || (typeof match.id !== "string" && typeof match.id !== "number") ||
+      !Array.isArray(match.teams) || match.teams.length < 2) {
+    throw new Error("CricAPI returned a match without an id or two team names.");
+  }
+  const sourceMatchId = String(match.id);
+  const internalMatchId = `cricapi-${sourceMatchId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  if (internalMatchId === "cricapi-") throw new Error("CricAPI returned an invalid match id.");
+  const teams = match.teams.slice(0, 2).map((team) => String(team));
+  const sourceScores = Array.isArray(match.score) ? match.score : [];
+  const scoreEntries = sourceScores.map((entry, index) => {
+    const runs = Number(entry.r ?? entry.runs ?? 0);
+    const wickets = Number(entry.w ?? entry.wickets ?? 0);
+    const legalBalls = oversToLegalBalls(entry.o ?? entry.overs ?? 0);
+    if (!Number.isFinite(runs) || runs < 0 || !Number.isFinite(wickets) || wickets < 0) {
+      throw new Error("CricAPI returned invalid score values.");
+    }
+    const runRate = legalBalls ? Number((runs * 6 / legalBalls).toFixed(2)) : 0;
+    return {
+      innings: index + 1,
+      runs,
+      wickets,
+      legalBalls,
+      overs: `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`,
+      runRate
+    };
+  });
+  const latest = scoreEntries.at(-1) || {
+    innings: 1,
+    runs: 0,
+    wickets: 0,
+    legalBalls: 0,
+    overs: "0.0",
+    runRate: 0
+  };
+  const sourceInning = String(sourceScores.at(-1)?.inning || "").toLowerCase();
+  const battingIndex = teams.findIndex((team) => sourceInning.includes(team.toLowerCase()));
+  const currentInnings = latest.innings;
+  const resolvedBattingIndex = battingIndex >= 0 ? battingIndex : (currentInnings - 1) % 2;
+  const status = match.matchEnded ? "completed" : match.matchStarted ? "live" : "upcoming";
+  return {
+    id: internalMatchId,
+    sourceMatchId,
+    name: String(match.name || `${teams[0]} vs ${teams[1]}`),
+    teams,
+    format: String(match.matchType || "CRICKET").toUpperCase(),
+    battingTeam: teams[resolvedBattingIndex],
+    bowlingTeam: teams[1 - resolvedBattingIndex],
+    currentInnings,
+    score: latest,
+    innings: scoreEntries.length ? scoreEntries : [latest],
+    status
+  };
+}
+
+function getMatch(db, matchId) {
+  const match = db.prepare("SELECT * FROM matches WHERE id = ?").get(matchId);
+  if (!match) return null;
+  const external = db.prepare("SELECT * FROM external_score_snapshots WHERE match_id = ?").get(matchId);
+  if (external) {
+    return {
+      id: match.id,
+      status: external.match_status,
+      teams: [match.team_a, match.team_b],
+      name: external.match_name,
+      battingTeam: external.batting_team,
+      bowlingTeam: external.bowling_team,
+      format: external.match_format,
+      currentInnings: external.current_innings,
+      score: {
+        innings: external.current_innings,
+        runs: external.runs,
+        wickets: external.wickets,
+        legalBalls: external.legal_balls,
+        overs: legalOvers(external.legal_balls),
+        runRate: external.run_rate
+      },
+      innings: JSON.parse(external.innings_json),
+      dataMode: "score-snapshot",
+      lastUpdated: external.updated_at
+    };
+  }
+  const score = inningsScore(db, matchId, match.current_innings);
+  const innings = db.prepare("SELECT DISTINCT innings FROM balls WHERE match_id = ? ORDER BY innings").all(matchId)
+    .map((row) => inningsScore(db, matchId, row.innings));
+  if (!innings.some((row) => row.innings === match.current_innings)) innings.push(score);
+  return {
+    id: match.id,
+    status: match.status,
+    teams: [match.team_a, match.team_b],
+    battingTeam: teams[(match.current_innings - 1) % 2].name,
+    bowlingTeam: teams[match.current_innings % 2].name,
+    format: "ODI",
+    currentInnings: match.current_innings,
+    score,
+    innings
+  };
+}
+
+function matchExists(db, matchId) {
+  return Boolean(db.prepare("SELECT id FROM matches WHERE id = ?").get(matchId));
+}
+
+function scorePredictions(db, matchId, innings, overNumber, inningsEnded = false) {
+  const legal = db.prepare(`
+    SELECT COUNT(*) AS count FROM balls
+    WHERE match_id = ? AND innings = ? AND over_number = ? AND legal = 1
+  `).get(matchId, innings, overNumber).count;
+  if (legal < 6 && !inningsEnded) return;
+  const runs = db.prepare(`
+    SELECT COALESCE(SUM(runs), 0) AS runs FROM balls
+    WHERE match_id = ? AND innings = ? AND over_number = ?
+  `).get(matchId, innings, overNumber).runs;
+  const actual = makeBucket(runs);
+  const actualIndex = buckets.indexOf(actual);
+  const predictions = db.prepare(`
+    SELECT id, bucket FROM predictions
+    WHERE match_id = ? AND innings = ? AND over_number = ? AND scored = 0
+  `).all(matchId, innings, overNumber);
+  const update = db.prepare("UPDATE predictions SET points = ?, scored = 1 WHERE id = ?");
+  for (const prediction of predictions) {
+    const distance = Math.abs(buckets.indexOf(prediction.bucket) - actualIndex);
+    update.run(distance === 0 ? 10 : distance === 1 ? 3 : 0, prediction.id);
+  }
+}
+
+function leaderboard(db, matchId) {
+  return db.prepare(`
+    SELECT u.id AS userId, u.name, SUM(p.points) AS points,
+           COUNT(p.id) AS predictions, SUM(p.scored) AS scoredPredictions
+    FROM predictions p JOIN users u ON u.id = p.user_id
+    WHERE p.match_id = ?
+    GROUP BY u.id, u.name
+    ORDER BY points DESC, predictions DESC, u.name COLLATE NOCASE ASC
+    LIMIT 50
+  `).all(matchId).map((row, index) => ({ rank: index + 1, ...row }));
+}
+
+function textLooksAbusive(text) {
+  return /\b(?:fuck|fucking|shit|bitch|asshole|bastard|cunt|motherfucker)\b/i.test(text);
+}
+
+async function geminiText(apiKey, model, prompt) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
+    body: JSON.stringify({
+      contents: [{ parts: [{ text: prompt }] }],
+      generationConfig: { temperature: 0.3, maxOutputTokens: 160 }
+    }),
+    signal: AbortSignal.timeout(8000)
+  });
+  if (!response.ok) throw new Error(`Gemini returned HTTP ${response.status}.`);
+  const data = await response.json();
+  const output = data.candidates?.[0]?.content?.parts?.map((part) => part.text || "").join("").trim();
+  if (!output) throw new Error("Gemini returned no text.");
+  return output;
+}
+
+function describeAsk(question, match, db) {
+  const q = question.toLowerCase();
+  const current = match.score;
+  if (/\b(top scorer|most runs|highest (?:run )?scorer|who scored (?:the )?most)\b/.test(q)) {
+    const player = db.prepare(`
+      SELECT batter AS name, SUM(runs) AS runs
+      FROM balls WHERE match_id = ? AND innings = ?
+      GROUP BY batter ORDER BY runs DESC, batter LIMIT 1
+    `).get(match.id, current.innings);
+    return player ? `${player.name} leads the current innings with ${player.runs} runs.` : "There are no batting figures yet, so I can't identify a top scorer.";
+  }
+  if (/\b(top wicket.?taker|most wickets|leading wicket.?taker)\b/.test(q)) {
+    const player = db.prepare(`
+      SELECT bowler AS name, SUM(wickets) AS wickets
+      FROM balls WHERE match_id = ? AND innings = ?
+      GROUP BY bowler ORDER BY wickets DESC, bowler LIMIT 1
+    `).get(match.id, current.innings);
+    return player?.wickets ? `${player.name} has taken ${player.wickets} wicket${player.wickets === 1 ? "" : "s"} in the current innings.` : "No wickets have been recorded in the current innings.";
+  }
+  if (/\b(score|runs|wickets|run rate)\b/.test(q)) {
+    return `${match.teams[current.innings === 1 ? 0 : 1]} are ${current.runs}/${current.wickets} after ${current.overs} overs, scoring at ${current.runRate} runs per over.`;
+  }
+  if (/\b(over|overs|how many balls)\b/.test(q)) {
+    return `The current innings is ${current.overs} overs in, with ${current.legalBalls} legal deliveries recorded.`;
+  }
+  if (/\b(last ball|latest ball|last delivery|what happened)\b/.test(q)) {
+    const ball = db.prepare(`
+      SELECT batter, bowler, runs, wickets, event, over_number, ball_number
+      FROM balls WHERE match_id = ? ORDER BY seq DESC LIMIT 1
+    `).get(match.id);
+    return ball ? `The latest delivery was ${ball.over_number}.${ball.ball_number}: ${ball.event === "wicket" ? `${ball.batter} was out` : `${ball.batter} scored ${ball.runs}`}.` : "No deliveries have been recorded yet.";
+  }
+  return "I can only answer from recorded match data. Try asking about the current score, overs, top scorer, top wicket-taker, or latest delivery.";
+}
+
+function messageFrame(text) {
+  const payload = Buffer.from(text);
+  if (payload.length < 126) {
+    return Buffer.concat([Buffer.from([0x81, payload.length]), payload]);
+  }
+  if (payload.length <= 0xffff) {
+    const header = Buffer.alloc(4);
+    header[0] = 0x81;
+    header[1] = 126;
+    header.writeUInt16BE(payload.length, 2);
+    return Buffer.concat([header, payload]);
+  }
+  const header = Buffer.alloc(10);
+  header[0] = 0x81;
+  header[1] = 127;
+  header.writeBigUInt64BE(BigInt(payload.length), 2);
+  return Buffer.concat([header, payload]);
+}
+
+function sendSocket(socket, data) {
+  if (!socket.destroyed) socket.write(messageFrame(JSON.stringify(data)));
+}
+
+function parseSocketFrames(client, chunk) {
+  client.buffer = Buffer.concat([client.buffer, chunk]);
+  while (client.buffer.length >= 2) {
+    const first = client.buffer[0];
+    const second = client.buffer[1];
+    const opcode = first & 0x0f;
+    const masked = (second & 0x80) !== 0;
+    let length = second & 0x7f;
+    let offset = 2;
+    if (length === 126) {
+      if (client.buffer.length < 4) return;
+      length = client.buffer.readUInt16BE(2);
+      offset = 4;
+    } else if (length === 127) {
+      if (client.buffer.length < 10) return;
+      const wideLength = client.buffer.readBigUInt64BE(2);
+      if (wideLength > 65_536n) {
+        client.socket.destroy();
+        return;
+      }
+      length = Number(wideLength);
+      offset = 10;
+    }
+    if (!masked || length > 65_536) {
+      client.socket.destroy();
+      return;
+    }
+    if (client.buffer.length < offset + 4 + length) return;
+    const mask = client.buffer.subarray(offset, offset + 4);
+    const payload = Buffer.from(client.buffer.subarray(offset + 4, offset + 4 + length));
+    for (let index = 0; index < payload.length; index += 1) payload[index] ^= mask[index % 4];
+    client.buffer = client.buffer.subarray(offset + 4 + length);
+    if (opcode === 0x8) {
+      client.socket.end(Buffer.from([0x88, 0x00]));
+      return;
+    }
+    if (opcode === 0x9) {
+      client.socket.write(Buffer.concat([Buffer.from([0x8a, payload.length]), payload]));
+    }
+  }
+}
+
+export function createApp(options = {}) {
+  const dbPath = options.dbPath || process.env.DB_PATH || join(here, "data", "krikbuzz.sqlite");
+  if (dbPath !== ":memory:") {
+    mkdirSync(dirname(resolve(dbPath)), { recursive: true });
+  }
+  const db = createDatabase(dbPath);
+  const secret = options.secret || process.env.JWT_SECRET || randomBytes(32).toString("hex");
+  const geminiKey = options.geminiKey ?? process.env.GEMINI_API_KEY;
+  const geminiModel = options.geminiModel || process.env.GEMINI_MODEL || "gemini-2.0-flash";
+  const cricketApiKey = options.cricketApiKey ?? process.env.CRICKET_API_KEY;
+  const cricketApiUrl = options.cricketApiUrl || process.env.CRICKET_API_URL || "https://api.cricapi.com/v1/currentMatches";
+  const cricketMatchId = options.cricketMatchId ?? process.env.CRICKET_MATCH_ID;
+  const cricketFetch = options.fetchImpl || fetch;
+  const cricketPollInterval = Number(options.cricketPollIntervalMs ?? process.env.CRICKET_POLL_INTERVAL_MS ?? 1_200_000);
+  const adminEmail = (options.adminEmail ?? process.env.ADMIN_EMAIL ?? "").trim().toLowerCase();
+  const adminPassword = options.adminPassword ?? process.env.ADMIN_PASSWORD;
+  const clients = new Map();
+  const chatTimes = new Map();
+  const activeSockets = new Set();
+  let simulatorTimer;
+  let cricketTimer;
+  let cricketSyncPromise;
+
+  if (adminEmail && adminPassword) {
+    validatePassword(adminPassword);
+    const existing = db.prepare("SELECT id FROM users WHERE email = ?").get(adminEmail);
+    if (existing) {
+      db.prepare("UPDATE users SET role = 'admin' WHERE id = ?").run(existing.id);
+    } else {
+      const record = passwordRecord(adminPassword);
+      db.prepare(`
+        INSERT INTO users (id, email, password_salt, password_hash, name, role, created_at)
+        VALUES (?, ?, ?, ?, ?, 'admin', ?)
+      `).run(randomBytes(16).toString("hex"), adminEmail, record.salt, record.hash, "Match Admin", new Date().toISOString());
+    }
+  }
+
+  function currentUser(req) {
+    const authorization = req.headers.authorization || "";
+    const match = authorization.match(/^Bearer\s+(.+)$/i);
+    const userId = match && verifyToken(match[1], secret);
+    return userId ? getUserById(db, userId) : null;
+  }
+
+  function requireUser(req) {
+    const user = currentUser(req);
+    if (!user) throw new HttpError(401, "Sign in to continue.");
+    return user;
+  }
+
+  function requireMatch(matchId) {
+    if (!matchExists(db, matchId)) throw new HttpError(404, "Match not found.");
+  }
+
+  function broadcast(matchId, data) {
+    const matchClients = clients.get(matchId);
+    if (!matchClients) return;
+    for (const client of matchClients) sendSocket(client.socket, data);
+  }
+
+  async function syncCricketSnapshot() {
+    if (!cricketApiKey) throw new Error("CRICKET_API_KEY is not configured.");
+    if (cricketSyncPromise) return cricketSyncPromise;
+    cricketSyncPromise = (async () => {
+      const endpoint = new URL(cricketApiUrl);
+      endpoint.searchParams.set("apikey", cricketApiKey);
+      endpoint.searchParams.set("offset", "0");
+      const response = await cricketFetch(endpoint, { signal: AbortSignal.timeout(10_000) });
+      if (!response.ok) throw new Error(`CricAPI returned HTTP ${response.status}.`);
+      const payload = await response.json();
+      if (payload.status !== "success" || !Array.isArray(payload.data)) {
+        throw new Error(typeof payload.reason === "string" ? `CricAPI: ${payload.reason}` : "CricAPI returned an invalid response.");
+      }
+      const available = payload.data;
+      const selected = cricketMatchId
+        ? available.find((match) => String(match.id) === String(cricketMatchId))
+        : available.find((match) => match.matchStarted && !match.matchEnded) ||
+          available.find((match) => !match.matchEnded) ||
+          available[0];
+      if (!selected) return null;
+      const match = normalizeExternalMatch(selected);
+      const updatedAt = new Date().toISOString();
+      db.prepare(`
+        INSERT INTO matches (id, team_a, team_b, status, current_innings, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          team_a = excluded.team_a, team_b = excluded.team_b,
+          status = excluded.status, current_innings = excluded.current_innings
+      `).run(match.id, match.teams[0], match.teams[1], match.status, match.currentInnings, updatedAt);
+      db.prepare(`
+        INSERT INTO external_score_snapshots (
+          match_id, source_match_id, match_name, match_format, batting_team, bowling_team,
+          current_innings, runs, wickets, legal_balls, run_rate, match_status,
+          innings_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(match_id) DO UPDATE SET
+          source_match_id = excluded.source_match_id,
+          match_name = excluded.match_name,
+          match_format = excluded.match_format,
+          batting_team = excluded.batting_team,
+          bowling_team = excluded.bowling_team,
+          current_innings = excluded.current_innings,
+          runs = excluded.runs,
+          wickets = excluded.wickets,
+          legal_balls = excluded.legal_balls,
+          run_rate = excluded.run_rate,
+          match_status = excluded.match_status,
+          innings_json = excluded.innings_json,
+          updated_at = excluded.updated_at
+      `).run(
+        match.id, match.sourceMatchId, match.name, match.format, match.battingTeam, match.bowlingTeam,
+        match.currentInnings, match.score.runs, match.score.wickets, match.score.legalBalls,
+        match.score.runRate, match.status, JSON.stringify(match.innings), updatedAt
+      );
+      broadcast(match.id, { type: "score", updatedAt });
+      return getMatch(db, match.id);
+    })();
+    try {
+      return await cricketSyncPromise;
+    } finally {
+      cricketSyncPromise = null;
+    }
+  }
+
+  function createBall(matchId = demoId) {
+    const matchRow = db.prepare("SELECT * FROM matches WHERE id = ?").get(matchId);
+    if (!matchRow) throw new HttpError(404, "Match not found.");
+    let innings = matchRow.current_innings;
+    let stats = inningsStats(db, matchId, innings);
+    if (stats.legal_balls >= 120 || stats.wickets >= 10) {
+      innings += 1;
+      db.prepare("UPDATE matches SET current_innings = ? WHERE id = ?").run(innings, matchId);
+      stats = inningsStats(db, matchId, innings);
+    }
+    const battingTeam = teams[(innings - 1) % 2];
+    const bowlingTeam = teams[innings % 2];
+    const roll = Math.random();
+    let runs = 0;
+    let wickets = 0;
+    let legal = 1;
+    let event = "dot";
+    if (roll < 0.26) {
+      runs = 0;
+      event = "dot";
+    } else if (roll < 0.54) {
+      runs = 1;
+      event = "run";
+    } else if (roll < 0.66) {
+      runs = 2;
+      event = "two";
+    } else if (roll < 0.76) {
+      runs = 4;
+      event = "four";
+    } else if (roll < 0.81) {
+      runs = 6;
+      event = "six";
+    } else if (roll < 0.87) {
+      wickets = 1;
+      event = "wicket";
+    } else if (roll < 0.94) {
+      runs = 1;
+      legal = 0;
+      event = "wide";
+    } else {
+      runs = 1;
+      legal = 0;
+      event = "no-ball";
+    }
+    const batter = battingTeam.players[Math.floor(Math.random() * battingTeam.players.length)];
+    const bowler = bowlingTeam.players[Math.floor(Math.random() * bowlingTeam.players.length)];
+    const overNumber = Math.floor(stats.legal_balls / 6) + 1;
+    const ballNumber = (stats.legal_balls % 6) + 1;
+    const ball = {
+      match_id: matchId,
+      innings,
+      over_number: overNumber,
+      ball_number: ballNumber,
+      batter,
+      bowler,
+      runs,
+      wickets,
+      legal,
+      event,
+      commentary: ""
+    };
+    ball.commentary = fallbackCommentary(ball);
+    const result = db.prepare(`
+      INSERT INTO balls (match_id, innings, over_number, ball_number, batter, bowler, runs, wickets, legal, event, commentary, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      ball.match_id, ball.innings, ball.over_number, ball.ball_number, ball.batter, ball.bowler,
+      ball.runs, ball.wickets, ball.legal, ball.event, ball.commentary, new Date().toISOString()
+    );
+    ball.seq = Number(result.lastInsertRowid);
+    ball.type = "ball";
+    const afterStats = inningsStats(db, matchId, innings);
+    scorePredictions(db, matchId, innings, overNumber, afterStats.wickets >= 10 || afterStats.legal_balls >= 120);
+    broadcast(matchId, ball);
+    if (geminiKey) {
+      void geminiText(geminiKey, geminiModel,
+        `Write one short, lively cricket commentary line using only these delivery facts. Do not add facts: ${JSON.stringify(ball)}`)
+        .then((commentary) => {
+          db.prepare("UPDATE balls SET commentary = ? WHERE seq = ?").run(commentary, ball.seq);
+          broadcast(matchId, { type: "commentary", seq: ball.seq, commentary });
+        })
+        .catch((error) => console.error("AI commentary failed:", error.message));
+    }
+    return ball;
+  }
+
+  async function handle(req, res) {
+    const url = new URL(req.url, "http://localhost");
+    const path = url.pathname;
+    try {
+      if (req.method === "GET" && path === "/api/health") {
+        return json(res, 200, { status: "ok" });
+      }
+      if (req.method === "POST" && (path === "/api/auth/signup" || path === "/api/auth/login")) {
+        const body = await readJson(req);
+        const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new HttpError(400, "Enter a valid email address.");
+        validatePassword(body.password);
+        let user;
+        if (path.endsWith("/signup")) {
+          const name = typeof body.name === "string" ? body.name.trim().slice(0, 60) : "";
+          if (!name) throw new HttpError(400, "Name is required.");
+          if (db.prepare("SELECT id FROM users WHERE email = ?").get(email)) {
+            throw new HttpError(409, "An account with this email already exists.");
+          }
+          const id = randomBytes(16).toString("hex");
+          const record = passwordRecord(body.password);
+          db.prepare(`
+            INSERT INTO users (id, email, password_salt, password_hash, name, role, created_at)
+            VALUES (?, ?, ?, ?, ?, 'fan', ?)
+          `).run(id, email, record.salt, record.hash, name, new Date().toISOString());
+          user = getUserById(db, id);
+        } else {
+          const stored = db.prepare("SELECT * FROM users WHERE email = ?").get(email);
+          const candidate = stored && scryptSync(body.password, stored.password_salt, 64);
+          const expected = stored && Buffer.from(stored.password_hash, "hex");
+          if (!stored || !timingSafeEqual(candidate, expected)) throw new HttpError(401, "Email or password is incorrect.");
+          user = safeUser(stored);
+        }
+        return json(res, 200, { token: signToken(user, secret), user: safeUser(user) });
+      }
+      if (req.method === "GET" && path === "/api/matches") {
+        if (cricketApiKey) {
+          const latest = db.prepare(`
+            SELECT match_id FROM external_score_snapshots ORDER BY updated_at DESC LIMIT 1
+          `).get();
+          return json(res, 200, { matches: latest ? [getMatch(db, latest.match_id)] : [] });
+        }
+        return json(res, 200, { matches: [getMatch(db, demoId)] });
+      }
+      const ballsRoute = path.match(/^\/api\/matches\/([^/]+)\/balls$/);
+      if (req.method === "GET" && ballsRoute) {
+        const matchId = decodeURIComponent(ballsRoute[1]);
+        requireMatch(matchId);
+        const since = Number(url.searchParams.get("since") || 0);
+        if (!Number.isSafeInteger(since) || since < 0) throw new HttpError(400, "since must be a non-negative sequence number.");
+        const balls = db.prepare(`
+          SELECT seq, match_id, innings, over_number, ball_number, batter, bowler,
+                 runs, wickets, legal, event, commentary, created_at
+          FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq
+        `).all(matchId, since);
+        return json(res, 200, { balls });
+      }
+      const leaderboardRoute = path.match(/^\/api\/matches\/([^/]+)\/leaderboard$/);
+      if (req.method === "GET" && leaderboardRoute) {
+        const matchId = decodeURIComponent(leaderboardRoute[1]);
+        requireMatch(matchId);
+        return json(res, 200, { leaderboard: leaderboard(db, matchId) });
+      }
+      const predictionRoute = path.match(/^\/api\/matches\/([^/]+)\/predictions$/);
+      if (req.method === "POST" && predictionRoute) {
+        const user = requireUser(req);
+        const matchId = decodeURIComponent(predictionRoute[1]);
+        requireMatch(matchId);
+        if (db.prepare("SELECT match_id FROM external_score_snapshots WHERE match_id = ?").get(matchId)) {
+          throw new HttpError(409, "Predictions need ball-by-ball data, which this score-snapshot feed does not provide.");
+        }
+        const body = await readJson(req);
+        if (!Number.isSafeInteger(body.innings) || body.innings < 1 ||
+            !Number.isSafeInteger(body.over) || body.over < 1 || !buckets.includes(body.bucket)) {
+          throw new HttpError(400, "Provide an innings, over and bucket of 0-5, 6-10 or 11+.");
+        }
+        if (db.prepare(`
+          SELECT seq FROM balls WHERE match_id = ? AND innings = ? AND over_number = ? LIMIT 1
+        `).get(matchId, body.innings, body.over)) {
+          throw new HttpError(409, "Predictions for this over are locked.");
+        }
+        try {
+          db.prepare(`
+            INSERT INTO predictions (id, match_id, user_id, innings, over_number, bucket, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+          `).run(randomBytes(16).toString("hex"), matchId, user.id, body.innings, body.over, body.bucket, new Date().toISOString());
+        } catch (error) {
+          if (error.errcode === 2067) throw new HttpError(409, "You already predicted this over.");
+          throw error;
+        }
+        return json(res, 201, { status: "saved", innings: body.innings, over: body.over, bucket: body.bucket });
+      }
+      const chatRoute = path.match(/^\/api\/matches\/([^/]+)\/chat$/);
+      if (req.method === "GET" && chatRoute) {
+        const matchId = decodeURIComponent(chatRoute[1]);
+        requireMatch(matchId);
+        const messages = db.prepare(`
+          SELECT id, match_id AS matchId, user_id AS userId, user_name AS name,
+                 text, created_at AS createdAt
+          FROM chat_messages WHERE match_id = ? ORDER BY rowid DESC LIMIT 50
+        `).all(matchId).reverse();
+        return json(res, 200, { messages });
+      }
+      if (req.method === "POST" && chatRoute) {
+        const user = requireUser(req);
+        const matchId = decodeURIComponent(chatRoute[1]);
+        requireMatch(matchId);
+        const body = await readJson(req);
+        const text = typeof body.text === "string" ? body.text.trim() : "";
+        if (!text || text.length > 500) throw new HttpError(400, "Message must be between 1 and 500 characters.");
+        const now = Date.now();
+        const key = `${matchId}:${user.id}`;
+        const recent = (chatTimes.get(key) || []).filter((time) => now - time < 10_000);
+        if (recent.length >= 5) throw new HttpError(429, "Slow down — you can send 5 messages every 10 seconds.");
+        recent.push(now);
+        chatTimes.set(key, recent);
+        let moderated = textLooksAbusive(text);
+        if (geminiKey) {
+          try {
+            const moderation = await geminiText(geminiKey, geminiModel,
+              `Moderate this cricket fan chat message. Decide if it contains abuse, harassment, hate or threats. Reply with exactly SAFE or ABUSE. Message: ${JSON.stringify(text)}`);
+            moderated = moderated || /\bABUSE\b/i.test(moderation);
+          } catch (error) {
+            console.error("AI chat moderation failed:", error.message);
+          }
+        }
+        if (moderated) throw new HttpError(422, "This message was blocked by chat moderation.");
+        const message = {
+          id: randomBytes(16).toString("hex"),
+          matchId,
+          userId: user.id,
+          name: user.name,
+          text,
+          createdAt: new Date().toISOString()
+        };
+        db.prepare(`
+          INSERT INTO chat_messages (id, match_id, user_id, user_name, text, created_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run(message.id, matchId, user.id, user.name, text, message.createdAt);
+        broadcast(matchId, { type: "chat", message });
+        return json(res, 201, { message });
+      }
+      const askRoute = path.match(/^\/api\/matches\/([^/]+)\/ask$/);
+      if (req.method === "POST" && askRoute) {
+        requireUser(req);
+        const matchId = decodeURIComponent(askRoute[1]);
+        requireMatch(matchId);
+        const body = await readJson(req);
+        const question = typeof body.question === "string" ? body.question.trim().slice(0, 300) : "";
+        if (!question) throw new HttpError(400, "Question is required.");
+        const match = getMatch(db, matchId);
+        const lowerQuestion = question.toLowerCase();
+        const asksPlayerStats = /\b(top scorer|most runs|highest (?:run )?scorer|who scored (?:the )?most|top wicket.?taker|most wickets|leading wicket.?taker|last ball|latest ball|last delivery|what happened)\b/.test(lowerQuestion);
+        const groundedAnswer = match.dataMode === "score-snapshot" && asksPlayerStats
+          ? "This score-snapshot feed does not include player or delivery details, so I can't answer that from the available match data."
+          : describeAsk(question, match, db);
+        let answer = groundedAnswer;
+        if (geminiKey && !groundedAnswer.startsWith("I can only answer") &&
+            !groundedAnswer.startsWith("This score-snapshot") &&
+            !groundedAnswer.startsWith("There are no") && !groundedAnswer.startsWith("No deliveries")) {
+          try {
+            const generated = await geminiText(geminiKey, geminiModel,
+              `Answer the user's cricket question in one sentence using only these recorded facts. Do not add names, events, or numbers. If the facts do not answer it, say so.\nFacts: ${groundedAnswer}\nQuestion: ${question}`);
+            const allowedNumbers = new Set(groundedAnswer.match(/\d+(?:\.\d+)?/g) || []);
+            const generatedNumbers = generated.match(/\d+(?:\.\d+)?/g) || [];
+            if (generatedNumbers.every((number) => allowedNumbers.has(number))) answer = generated;
+          } catch (error) {
+            console.error("AI match Q&A failed:", error.message);
+          }
+        }
+        return json(res, 200, { answer });
+      }
+      const simulateRoute = path.match(/^\/api\/matches\/([^/]+)\/simulate$/);
+      if (req.method === "POST" && simulateRoute) {
+        const user = requireUser(req);
+        if (user.role !== "admin") throw new HttpError(403, "Admin role required.");
+        const matchId = decodeURIComponent(simulateRoute[1]);
+        if (db.prepare("SELECT match_id FROM external_score_snapshots WHERE match_id = ?").get(matchId)) {
+          throw new HttpError(409, "Manual simulation is disabled for a real score-snapshot match.");
+        }
+        return json(res, 201, { ball: createBall(matchId) });
+      }
+      if (req.method === "GET" && (path === "/" || path === "/index.html" || path === "/style.css" || path === "/app.js")) {
+        const file = path === "/" ? "index.html" : path.slice(1);
+        const content = await readFile(join(publicDir, file));
+        res.writeHead(200, { "content-type": mimeTypes[extname(file)], "cache-control": "no-cache" });
+        return res.end(content);
+      }
+      return json(res, 404, { error: "Not found." });
+    } catch (error) {
+      if (error instanceof HttpError) return json(res, error.status, { error: error.message });
+      console.error("Request failed:", error);
+      if (!res.headersSent) return json(res, 500, { error: "Internal server error." });
+      res.end();
+    }
+  }
+
+  const server = createServer((req, res) => {
+    void handle(req, res);
+  });
+
+  server.on("upgrade", (req, socket) => {
+    const url = new URL(req.url, "http://localhost");
+    const matchId = url.searchParams.get("matchId");
+    const since = Number(url.searchParams.get("since") || 0);
+    const key = req.headers["sec-websocket-key"];
+    if (url.pathname !== "/ws" || !matchId || !matchExists(db, matchId) ||
+        !Number.isSafeInteger(since) || since < 0 ||
+        req.headers["sec-websocket-version"] !== "13" || !key) {
+      socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+      return;
+    }
+    const accept = createHash("sha1").update(key + wsGuid).digest("base64");
+    socket.write([
+      "HTTP/1.1 101 Switching Protocols",
+      "Upgrade: websocket",
+      "Connection: Upgrade",
+      `Sec-WebSocket-Accept: ${accept}`,
+      "\r\n"
+    ].join("\r\n"));
+    const client = { socket, matchId, buffer: Buffer.alloc(0) };
+    activeSockets.add(client);
+    const matchClients = clients.get(matchId) || new Set();
+    clients.set(matchId, matchClients);
+    const missed = db.prepare(`
+      SELECT seq, match_id, innings, over_number, ball_number, batter, bowler,
+             runs, wickets, legal, event, commentary, created_at
+      FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq
+    `).all(matchId, since);
+    for (const ball of missed) sendSocket(socket, { type: "ball", ...ball });
+    matchClients.add(client);
+    socket.on("data", (chunk) => parseSocketFrames(client, chunk));
+    socket.on("close", () => {
+      matchClients.delete(client);
+      activeSockets.delete(client);
+      if (!matchClients.size) clients.delete(matchId);
+    });
+    socket.on("error", () => {
+      matchClients.delete(client);
+      activeSockets.delete(client);
+    });
+  });
+
+  const autoSimulator = options.autoSimulator ?? !cricketApiKey;
+  if (autoSimulator) {
+    simulatorTimer = setInterval(() => {
+      try {
+        createBall(demoId);
+      } catch (error) {
+        console.error("Demo simulator failed:", error);
+      }
+    }, options.simulatorInterval || 2000);
+    simulatorTimer.unref();
+  }
+  const autoCricketSync = options.autoCricketSync ?? Boolean(cricketApiKey);
+  if (autoCricketSync) {
+    void syncCricketSnapshot().catch((error) => console.error("CricAPI score sync failed:", error.message));
+    if (cricketPollInterval > 0) {
+      cricketTimer = setInterval(() => {
+        void syncCricketSnapshot().catch((error) => console.error("CricAPI score sync failed:", error.message));
+      }, cricketPollInterval);
+      cricketTimer.unref();
+    }
+  }
+
+  return {
+    server,
+    db,
+    simulateBall: createBall,
+    syncCricketSnapshot,
+    close() {
+      if (simulatorTimer) clearInterval(simulatorTimer);
+      if (cricketTimer) clearInterval(cricketTimer);
+      for (const client of activeSockets) client.socket.destroy();
+      db.close();
+    }
+  };
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const app = createApp();
+  const port = Number(process.env.PORT || 3000);
+  app.server.listen(port, () => {
+    console.log(`PitchSync Live running at http://localhost:${port}`);
+  });
+  const shutdown = () => {
+    app.server.close(() => {
+      app.close();
+      process.exit(0);
+    });
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+}

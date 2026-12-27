@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#10271f">
+    <meta name="description" content="PitchSync Live — a live cricket match centre with ball-by-ball action, fan predictions and match intelligence.">
+    <title>PitchSync Live — Match Centre</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700;800&family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/style.css">
+  </head>
+  <body>
+    <div class="site-shell">
+      <header class="topbar">
+        <a class="brand" href="/" aria-label="PitchSync Live home">
+          <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span>Pitch<span class="brand-light">Sync</span><small>LIVE MATCH CENTRE</small></span>
+        </a>
+        <div class="topbar-right">
+          <div class="live-status"><span class="live-dot"></span><span id="connection-label">CONNECTING</span></div>
+          <button class="login-button" id="auth-open" type="button">Sign in <span aria-hidden="true">↗</span></button>
+          <div class="user-menu hidden" id="user-menu">
+            <span class="user-avatar" id="user-avatar">F</span>
+            <span class="user-name" id="user-name">Fan</span>
+            <button class="logout-button" id="logout-button" type="button" aria-label="Sign out">↗</button>
+          </div>
+        </div>
+      </header>
+
+      <main>
+        <section class="match-heading">
+          <div class="eyebrow"><span class="eyebrow-line"></span> YOUR FRONT ROW SEAT</div>
+          <div class="heading-row">
+            <div>
+              <h1>Match <em>centre</em><span class="period">.</span></h1>
+              <p class="match-meta"><span id="match-format">ONE DAY INTERNATIONAL</span><span class="meta-divider">/</span><span id="match-name">DEMO MATCH</span></p>
+            </div>
+            <button class="share-button" id="share-button" type="button"><span aria-hidden="true">↗</span><span>Share match</span></button>
+          </div>
+        </section>
+
+        <section class="score-card" aria-label="Live scoreboard">
+          <div class="score-card-top">
+            <div class="live-pill"><span></span> LIVE NOW</div>
+            <div class="score-card-label" id="innings-label">1ST INNINGS <span>·</span> DEMO</div>
+            <div class="score-card-weather"><span aria-hidden="true">◉</span> <span id="score-source-label">BALL BY BALL</span></div>
+          </div>
+          <div class="score-main">
+            <div class="team-side team-home">
+              <div class="team-crest" aria-hidden="true"><span>IN</span><i></i></div>
+              <div class="team-copy"><span class="team-name" id="batting-team">INDIA</span><span class="team-caption">MEN'S CRICKET</span></div>
+            </div>
+            <div class="score-numbers">
+              <div class="runs-score" id="score-value" aria-live="polite">0<span>/0</span></div>
+              <div class="overs-line"><strong id="overs-value">0.0</strong> overs <span class="score-separator">·</span> CRR <strong id="run-rate">0.00</strong></div>
+            </div>
+            <div class="team-side team-away">
+              <div class="team-copy"><span class="team-name" id="bowling-team">AUSTRALIA</span><span class="team-caption">MEN'S CRICKET</span></div>
+              <div class="team-crest crest-away" aria-hidden="true"><span>AU</span><i></i></div>
+            </div>
+          </div>
+          <div class="score-card-bottom">
+            <span><span class="micro-dot"></span> <span id="live-summary">The match is underway</span></span>
+            <span class="target-note" id="target-note">A fresh innings. Every run counts.</span>
+          </div>
+        </section>
+
+        <div class="content-grid">
+          <div class="main-column">
+            <section class="panel ball-panel">
+              <div class="panel-heading">
+                <div><span class="section-index">01 / ACTION</span><h2>Ball by ball</h2></div>
+                <span class="feed-count"><span class="live-dot"></span><span id="feed-label">WAITING FOR FIRST BALL</span></span>
+              </div>
+              <div class="over-strip hidden" id="over-strip" aria-label="Current over deliveries"></div>
+              <div class="ball-feed" id="ball-feed" aria-live="polite">
+                <div class="empty-state"><span class="empty-ball">●</span><span>Setting the field. First delivery is coming up.</span></div>
+              </div>
+              <button class="load-more hidden" id="load-more" type="button">View full scorecard <span aria-hidden="true">↓</span></button>
+            </section>
+
+            <section class="panel fan-panel">
+              <div class="panel-heading fan-heading">
+                <div><span class="section-index">02 / THE CROWD</span><h2>Fans in the stands</h2></div>
+                <span class="fan-live-count"><span class="live-dot"></span> LIVE</span>
+              </div>
+              <div class="fan-tabs" role="tablist" aria-label="Fan features">
+                <button class="fan-tab active" id="tab-predict" type="button" role="tab" aria-selected="true" data-panel="predict-panel">Predict <span>01</span></button>
+                <button class="fan-tab" id="tab-leaderboard" type="button" role="tab" aria-selected="false" data-panel="leaderboard-panel">Leaderboard <span>02</span></button>
+                <button class="fan-tab" id="tab-chat" type="button" role="tab" aria-selected="false" data-panel="chat-panel">Fan chat <span>03</span></button>
+              </div>
+              <div class="tab-panel" id="predict-panel" role="tabpanel" aria-labelledby="tab-predict">
+                <div class="prediction-copy">
+                  <div><span class="mini-label">YOUR CALL, THE NEXT OVER</span><h3>How many runs in over <strong id="prediction-over">1</strong>?</h3></div>
+                  <span class="lock-note" id="prediction-lock">LOCKS AT FIRST BALL</span>
+                </div>
+                <div class="bucket-options" id="bucket-options">
+                  <button class="bucket-button" type="button" data-bucket="0-5"><span>0—5</span><small>QUIET OVER</small></button>
+                  <button class="bucket-button" type="button" data-bucket="6-10"><span>6—10</span><small>STEADY PACE</small></button>
+                  <button class="bucket-button" type="button" data-bucket="11+"><span>11+</span><small>BOUNDARY FEST</small></button>
+                </div>
+                <div class="prediction-footer"><span id="prediction-message">Sign in to make your prediction.</span><button id="prediction-submit" class="text-button" type="button">Lock it in <span aria-hidden="true">→</span></button></div>
+              </div>
+              <div class="tab-panel hidden" id="leaderboard-panel" role="tabpanel" aria-labelledby="tab-leaderboard">
+                <div class="leaderboard-intro"><span class="mini-label">MATCH POINTS</span><span class="leaderboard-caption">10 pts exact · 3 pts adjacent</span></div>
+                <div class="leaderboard-list" id="leaderboard-list"><div class="empty-state">Predictions will appear here.</div></div>
+              </div>
+              <div class="tab-panel hidden" id="chat-panel" role="tabpanel" aria-labelledby="tab-chat">
+                <div class="chat-window" id="chat-window" aria-live="polite"><div class="chat-welcome">Keep it about the cricket. Be kind, be a fan.</div></div>
+                <form class="chat-form" id="chat-form">
+                  <label class="sr-only" for="chat-input">Write a message to the fans</label>
+                  <input id="chat-input" name="text" maxlength="500" placeholder="Say something to the stands…" autocomplete="off">
+                  <button type="submit" aria-label="Send chat message">↑</button>
+                </form>
+                <p class="chat-hint" id="chat-hint">Sign in to join the conversation · 5 messages / 10 sec</p>
+              </div>
+            </section>
+          </div>
+
+          <aside class="side-column">
+            <section class="ask-card">
+              <div class="ask-card-top"><span class="ask-spark" aria-hidden="true">✳</span><span class="section-index">MATCH INTELLIGENCE</span><span class="ai-badge">AI</span></div>
+              <h2>Ask the<br><em>match.</em></h2>
+              <p>Answers from what’s happened on the pitch. Nothing made up.</p>
+              <div class="suggested-questions">
+                <button class="suggestion" type="button">Who’s the top scorer? <span>↗</span></button>
+                <button class="suggestion" type="button">What’s the score? <span>↗</span></button>
+                <button class="suggestion" type="button">What happened last ball? <span>↗</span></button>
+              </div>
+              <form class="ask-form" id="ask-form">
+                <label class="sr-only" for="ask-input">Ask a question about the match</label>
+                <input id="ask-input" name="question" maxlength="300" placeholder="Ask anything about this match…" autocomplete="off">
+                <button type="submit" aria-label="Ask the match">→</button>
+              </form>
+              <div class="ask-answer hidden" id="ask-answer" role="status"></div>
+              <div class="ask-footnote"><span>✳</span> GROUNDED IN LIVE MATCH DATA</div>
+            </section>
+
+            <section class="match-note">
+              <span class="section-index">THE LONG GAME</span>
+              <p>Every delivery. Every voice. <em>All in one place.</em></p>
+              <div class="match-note-bottom"><span>PITCHSYNC LIVE</span><span>EST. THIS OVER</span></div>
+            </section>
+
+            <section class="admin-card hidden" id="admin-card">
+              <span class="section-index">DEMO CONTROLS</span>
+              <h3>Match operator</h3>
+              <button id="simulate-button" type="button">Deliver next ball <span>→</span></button>
+              <p>Admin-only · Simulator also runs automatically.</p>
+            </section>
+          </aside>
+        </div>
+      </main>
+
+      <footer class="site-footer">
+        <a class="footer-brand" href="/">Pitch<span>Sync</span> Live</a>
+        <span>THE GAME NEVER STANDS STILL.</span>
+        <span>DEMO MATCH <span class="footer-dot">●</span> ALWAYS LIVE</span>
+      </footer>
+    </div>
+
+    <dialog class="auth-dialog" id="auth-dialog" aria-labelledby="auth-title">
+      <form method="dialog" class="dialog-close-wrap"><button class="dialog-close" aria-label="Close sign in">×</button></form>
+      <div class="dialog-kicker"><span class="brand-mark mini-mark" aria-hidden="true"><i></i><i></i><i></i></span> THE FANS' PAVILION</div>
+      <h2 id="auth-title">Get in the <em>game.</em></h2>
+      <p id="auth-description">Sign in to predict, chat and climb the leaderboard.</p>
+      <div class="auth-switch" role="tablist" aria-label="Account access">
+        <button type="button" class="auth-switch-button active" data-auth-mode="login" aria-selected="true">Sign in</button>
+        <button type="button" class="auth-switch-button" data-auth-mode="signup" aria-selected="false">Create account</button>
+      </div>
+      <form id="auth-form">
+        <label class="auth-name-field hidden" id="auth-name-field">Your name<input name="name" autocomplete="name" maxlength="60"></label>
+        <label>Email address<input name="email" type="email" autocomplete="email" required></label>
+        <label>Password<input name="password" type="password" autocomplete="current-password" minlength="8" required></label>
+        <p class="auth-error hidden" id="auth-error" role="alert"></p>
+        <button class="auth-submit" type="submit" id="auth-submit">Sign in <span>→</span></button>
+      </form>
+    </dialog>
+
+    <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
