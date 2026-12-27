@@ -6,6 +6,7 @@
     <meta name="theme-color" content="#10271f">
     <meta name="description" content="PitchSync Live — a live cricket match centre with ball-by-ball action, fan predictions and match intelligence.">
     <title>PitchSync Live — Match Centre</title>
+    <link rel="manifest" href="/manifest.webmanifest">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700;800&family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -112,9 +113,19 @@
           <div class="heading-row">
             <div>
               <h1>Match <em>centre</em><span class="period">.</span></h1>
-              <p class="match-meta"><span id="match-format">ONE DAY INTERNATIONAL</span><span class="meta-divider">/</span><span id="match-name">DEMO MATCH</span></p>
+              <p class="match-meta"><span id="match-format">T20</span><span class="meta-divider">/</span><span id="match-name">DEMO MATCH</span></p>
             </div>
-            <button class="share-button" id="share-button" type="button"><span aria-hidden="true">↗</span><span>Share match</span></button>
+            <div class="heading-tools">
+              <div class="match-picker">
+                <label class="sr-only" for="match-search">Search matches</label>
+                <input id="match-search" type="search" placeholder="Search matches" autocomplete="off">
+                <label class="sr-only" for="match-select">Select a match</label>
+                <select id="match-select" aria-label="Select match"></select>
+              </div>
+              <button class="match-utility hidden" id="install-app" type="button">Install</button>
+              <button class="match-utility hidden" id="notify-toggle" type="button">Alerts</button>
+              <button class="share-button" id="share-button" type="button"><span aria-hidden="true">↗</span><span>Share match</span></button>
+            </div>
           </div>
         </section>
 
@@ -140,6 +151,7 @@
           </div>
           <div class="score-card-bottom">
             <span><span class="micro-dot"></span> <span id="live-summary">The match is underway</span></span>
+            <span class="last-updated" id="last-updated">Waiting for score data</span>
             <span class="target-note" id="target-note">A fresh innings. Every run counts.</span>
           </div>
         </section>
@@ -155,12 +167,22 @@
               <div class="ball-feed" id="ball-feed" aria-live="polite">
                 <div class="empty-state"><span class="empty-ball">●</span><span>Setting the field. First delivery is coming up.</span></div>
               </div>
-              <button class="load-more hidden" id="load-more" type="button">View full scorecard <span aria-hidden="true">↓</span></button>
+              <button class="load-more" id="load-more" type="button" aria-expanded="false" aria-controls="scorecard-panel">View full scorecard <span aria-hidden="true">↓</span></button>
+            </section>
+
+            <section class="panel scorecard-panel hidden" id="scorecard-panel" aria-labelledby="scorecard-title">
+              <div class="panel-heading">
+                <div><span class="section-index">02 / THE SCOREBOOK</span><h2 id="scorecard-title">Full scorecard</h2></div>
+                <button class="text-button" id="scorecard-close" type="button">Close</button>
+              </div>
+              <div class="scorecard-content" id="scorecard-content" aria-live="polite">
+                <div class="empty-state">Loading innings details…</div>
+              </div>
             </section>
 
             <section class="panel fan-panel">
               <div class="panel-heading fan-heading">
-                <div><span class="section-index">02 / THE CROWD</span><h2>Fans in the stands</h2></div>
+                <div><span class="section-index">03 / THE CROWD</span><h2>Fans in the stands</h2></div>
                 <span class="fan-live-count"><span class="live-dot"></span> LIVE</span>
               </div>
               <div class="fan-tabs" role="tablist" aria-label="Fan features">
@@ -186,6 +208,8 @@
               </div>
               <div class="tab-panel hidden" id="chat-panel" role="tabpanel" aria-labelledby="tab-chat">
                 <div class="chat-window" id="chat-window" aria-live="polite"><div class="chat-welcome">Keep it about the cricket. Be kind, be a fan.</div></div>
+                <div class="chat-tools"><button class="text-button" id="muted-users-toggle" type="button" aria-expanded="false">Muted fans</button></div>
+                <div class="muted-users hidden" id="muted-users"></div>
                 <form class="chat-form" id="chat-form">
                   <label class="sr-only" for="chat-input">Write a message to the fans</label>
                   <input id="chat-input" name="text" maxlength="500" placeholder="Say something to the stands…" autocomplete="off">
@@ -256,6 +280,7 @@
       <form class="assistant-form" id="ask-form">
         <label class="sr-only" for="ask-input">Ask a question about the match</label>
         <input id="ask-input" name="question" maxlength="300" placeholder="Ask anything about this match…" autocomplete="off">
+        <button id="ask-mic" type="button" aria-label="Speak your question" title="Voice input">◖</button>
         <button id="assistant-send" type="submit" aria-label="Send question"><span aria-hidden="true">↑</span></button>
       </form>
       <div class="assistant-footer">

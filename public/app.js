@@ -1,4 +1,25 @@
-let matchId = "demo";
+const offlineCacheKey = "krikbuzz.offline-score";
+const mutedUsersKey = "krikbuzz.muted-users";
+
+function readOfflineSnapshot() {
+  try {
+    const cached = JSON.parse(localStorage.getItem(offlineCacheKey) || "null");
+    return cached?.match && Array.isArray(cached.balls) ? cached : null;
+  } catch {
+    return null;
+  }
+}
+
+function readMutedUsers() {
+  try {
+    return new Map(JSON.parse(localStorage.getItem(mutedUsersKey) || "[]"));
+  } catch {
+    return new Map();
+  }
+}
+
+const initialOfflineSnapshot = readOfflineSnapshot();
+let matchId = new URLSearchParams(location.search).get("matchId") || initialOfflineSnapshot?.match?.id || "demo";
 const tokenKey = "krikbuzz.token";
 const userKey = "krikbuzz.user";
 const state = {
@@ -10,10 +31,15 @@ const state = {
   refreshInterval: null,
   dashboardActive: false,
   balls: [],
+  matches: [],
+  offlineSnapshot: initialOfflineSnapshot,
+  matchSearch: "",
+  mutedUsers: readMutedUsers(),
   lastLiveUpdate: null,
   chatMessageIds: new Set(),
   scoreSnapshotOnly: false,
   noMatchAvailable: false,
+  cachedOfflineResponse: false,
   matchName: "",
   selectedBucket: null,
   currentOver: 1,
@@ -21,7 +47,13 @@ const state = {
   authMode: "login",
   resetToken: null,
   pendingAssistantQuestion: null,
-  assistantBusy: false
+  assistantBusy: false,
+  installPrompt: null,
+  pushEnabled: false,
+  pushSubscription: null,
+  pushKey: null,
+  pushInitialization: null,
+  serviceWorkerRegistration: null
 };
 
 const $ = (selector, scope = document) => scope.querySelector(selector);
@@ -41,6 +73,73 @@ function escapeHtml(value) {
   })[character]);
 }
 
+function renderMatchSelector(matches = state.matches) {
+  state.matches = matches;
+  const select = $("#match-select");
+  const search = state.matchSearch.trim().toLowerCase();
+  const filtered = matches.filter((match) =>
+    `${match.name} ${match.teams.join(" ")} ${match.status}`.toLowerCase().includes(search));
+  select.replaceChildren();
+  if (!filtered.length) {
+    const option = document.createElement("option");
+    option.value = "";
+    option.textContent = "No matches found";
+    select.append(option);
+    select.disabled = true;
+    return;
+  }
+  for (const match of filtered) {
+    const option = document.createElement("option");
+    option.value = match.id;
+    option.textContent = `${match.name || match.teams.join(" vs ")} · ${match.status.toUpperCase()}`;
+    select.append(option);
+  }
+  select.disabled = matches.length < 2;
+  if (filtered.some((match) => match.id === matchId)) select.value = matchId;
+  else if (!search) select.value = matches[0]?.id || "";
+}
+
+function persistOfflineSnapshot(match) {
+  const snapshot = { match, balls: state.balls, updatedAt: new Date().toISOString() };
+  state.offlineSnapshot = snapshot;
+  try {
+    localStorage.setItem(offlineCacheKey, JSON.stringify(snapshot));
+  } catch (error) {
+    console.error("Could not store the offline score:", error);
+  }
+}
+
+function matchUpdateTime(match) {
+  if (match.lastUpdated) return Date.parse(match.lastUpdated);
+  if ((state.cachedOfflineResponse || !navigator.onLine) && state.offlineSnapshot?.match?.id === match.id) {
+    return Date.parse(state.offlineSnapshot.updatedAt) || null;
+  }
+  return Date.now();
+}
+
+function switchMatch(selectedMatchId) {
+  if (!selectedMatchId || selectedMatchId === matchId ||
+      !state.matches.some((match) => match.id === selectedMatchId)) return;
+  matchId = selectedMatchId;
+  const nextUrl = new URL(location.href);
+  nextUrl.searchParams.set("matchId", matchId);
+  history.replaceState(null, "", nextUrl.href);
+  if (state.pushSubscription && state.user) {
+    void api("/api/push/subscribe", {
+      method: "POST",
+      body: JSON.stringify({ matchId, subscription: state.pushSubscription.toJSON() })
+    }).catch((error) => toast(error.message, true));
+  }
+  state.balls = [];
+  state.lastLiveUpdate = null;
+  state.selectedBucket = null;
+  state.chatMessageIds.clear();
+  $("#chat-window").innerHTML = '<div class="chat-welcome">Keep it about the cricket. Be kind, be a fan.</div>';
+  $("#scorecard-panel").classList.add("hidden");
+  $("#load-more").setAttribute("aria-expanded", "false");
+  void loadBalls();
+}
+
 function toast(message, error = false) {
   const element = $("#toast");
   element.textContent = message;
@@ -54,6 +153,12 @@ async function api(path, options = {}) {
   const headers = { "content-type": "application/json", ...options.headers };
   if (state.token) headers.authorization = `Bearer ${state.token}`;
   const response = await fetch(path, { ...options, headers });
+  if (response.headers.get("x-pitchsync-offline") === "true") {
+    state.cachedOfflineResponse = true;
+    setConnection("offline");
+  } else if (response.ok) {
+    state.cachedOfflineResponse = false;
+  }
   let result;
   try {
     result = await response.json();
@@ -70,6 +175,9 @@ async function api(path, options = {}) {
 function setConnection(status) {
   if (status === true) status = "live";
   else if (status === false) status = navigator.onLine ? "reconnecting" : "offline";
+  if ((status === "connecting" || status === "reconnecting") &&
+      (!navigator.onLine || state.cachedOfflineResponse)) status = "offline";
+  if (status === "live") state.cachedOfflineResponse = false;
   const label = $("#connection-label");
   const labels = {
     connecting: "CONNECTING",
@@ -148,12 +256,20 @@ function renderUser() {
     ? "Ask anything about the match."
     : "Sign in once to ask about the match.";
   $("#admin-card").classList.toggle("hidden", state.user?.role !== "admin");
+  if (signedIn) void initializePush();
   const predictionMessage = $("#prediction-message");
   if (!state.user) predictionMessage.textContent = "Sign in to make your prediction.";
   else if (!state.selectedBucket) predictionMessage.textContent = "Make your call before the first ball.";
   updatePredictionLock();
   if (signedIn && !state.dashboardActive) {
     state.dashboardActive = true;
+    const cached = state.offlineSnapshot;
+    if (cached?.match?.id === matchId) {
+      state.balls = cached.balls.slice(0, 60).sort((a, b) => b.seq - a.seq);
+      state.lastLiveUpdate = Date.parse(cached.updatedAt) || null;
+      applyScore(cached.match);
+      renderBallFeed();
+    }
     state.refreshInterval = setInterval(() => void refreshMatch(), 60_000);
     void loadBalls();
   }
@@ -243,7 +359,7 @@ function applyScore(match) {
   const statusLabel = match.status === "live" ? "LIVE NOW" : match.status === "completed" ? "MATCH COMPLETE" : "UPCOMING";
   $(".live-pill").innerHTML = `<span></span> ${statusLabel}`;
   $("#match-format").textContent = match.format || "CRICKET";
-  $("#match-name").textContent = state.scoreSnapshotOnly ? state.matchName : "DEMO MATCH";
+  $("#match-name").textContent = state.matchName;
   $("#score-source-label").textContent = state.scoreSnapshotOnly ? "SCORE SNAPSHOTS" : "BALL BY BALL";
   $("#batting-team").textContent = battingName.toUpperCase();
   $("#bowling-team").textContent = bowlingName.toUpperCase();
@@ -258,7 +374,11 @@ function applyScore(match) {
     : "The match is underway";
   $("#target-note").textContent = state.scoreSnapshotOnly
     ? `Snapshot updated ${new Date(match.lastUpdated).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
-    : currentInnings > 1 ? "Second innings · chase is on." : "A fresh innings. Every run counts.";
+    : currentInnings > 1 ? `${ordinal(currentInnings)} innings · play is on.` : "A fresh innings. Every run counts.";
+  const updateTime = match.lastUpdated ? Date.parse(match.lastUpdated) : state.lastLiveUpdate;
+  $("#last-updated").textContent = updateTime
+    ? `Updated ${new Date(updateTime).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
+    : "Waiting for score data";
   if (state.scoreSnapshotOnly) renderBallFeed();
   $("#prediction-over").textContent = state.currentOver;
   updatePredictionLock();
@@ -307,6 +427,23 @@ function handleSocketMessage(event) {
     if (row) row.textContent = message.commentary;
   }
   if (message.type === "chat") addChatMessage(message.message);
+  if (message.type === "chat_reactions") updateChatReactions(message.messageId, message.reactions);
+  if (message.type === "chat_moderation") {
+    const element = $$(".chat-message", $("#chat-window")).find((item) => item.dataset.messageId === message.messageId);
+    if (element) {
+      const status = $(".chat-moderation", element);
+      status.textContent = "Reported · under review";
+      status.hidden = false;
+    }
+  }
+  if (message.type === "innings_end") {
+    toast(message.completed ? "Match complete." : `Innings ${message.innings} complete.`);
+    void refreshMatch();
+    if (!$("#scorecard-panel").classList.contains("hidden")) void loadScorecard();
+  }
+  if (message.type === "innings_summary" && !$("#scorecard-panel").classList.contains("hidden")) {
+    void loadScorecard();
+  }
 }
 
 function connectSocket(lastSeq) {
@@ -343,10 +480,12 @@ async function refreshMatch() {
   try {
     const { matches } = await api("/api/matches");
     if (!isSignedIn()) return;
+    renderMatchSelector(matches);
     const match = matches.find((item) => item.id === matchId);
     if (match) {
+      state.lastLiveUpdate = matchUpdateTime(match);
       applyScore(match);
-      state.lastLiveUpdate = Date.now();
+      if (navigator.onLine && !state.cachedOfflineResponse) persistOfflineSnapshot(match);
     }
     else if (matches[0] && matches[0].id !== matchId) await loadBalls();
   } catch (error) {
@@ -362,7 +501,8 @@ async function loadBalls() {
   try {
     const { matches } = await api("/api/matches");
     if (!isSignedIn()) return;
-    const match = matches[0];
+    renderMatchSelector(matches);
+    const match = matches.find((item) => item.id === matchId) || matches[0];
     if (!match) {
       state.balls = [];
       state.scoreSnapshotOnly = false;
@@ -373,6 +513,7 @@ async function loadBalls() {
       $("#overs-value").textContent = "0.0";
       $("#run-rate").textContent = "0.00";
       $("#live-summary").textContent = "No current match is available from the score provider.";
+      $("#last-updated").textContent = "No score data available";
       setConnection("no-match");
       state.loadRetry = setTimeout(() => void loadBalls(), 60_000);
       return;
@@ -390,13 +531,26 @@ async function loadBalls() {
       state.chatMessageIds.clear();
       $("#chat-window").innerHTML = '<div class="chat-welcome">Keep it about the cricket. Be kind, be a fan.</div>';
       matchId = match.id;
+      const nextUrl = new URL(location.href);
+      nextUrl.searchParams.set("matchId", matchId);
+      history.replaceState(null, "", nextUrl.href);
+      if (state.pushSubscription && state.user) {
+        void api("/api/push/subscribe", {
+          method: "POST",
+          body: JSON.stringify({ matchId, subscription: state.pushSubscription.toJSON() })
+        }).catch((error) => toast(error.message, true));
+      }
+      renderMatchSelector(matches);
     }
+    state.lastLiveUpdate = matchUpdateTime(match);
     applyScore(match);
     const { balls } = await api(`/api/matches/${matchId}/balls?since=0`);
     if (!isSignedIn()) return;
     state.balls = balls.sort((a, b) => b.seq - a.seq).slice(0, 60);
-    state.lastLiveUpdate = Date.now();
+    state.lastLiveUpdate = matchUpdateTime(match);
+    applyScore(match);
     renderBallFeed();
+    if (navigator.onLine && !state.cachedOfflineResponse) persistOfflineSnapshot(match);
     connectSocket(state.balls[0]?.seq || 0);
     void refreshLeaderboard();
     void loadChatHistory();
@@ -429,17 +583,121 @@ async function refreshLeaderboard() {
 
 function addChatMessage(message) {
   if (state.chatMessageIds.has(message.id)) return;
+  if (state.mutedUsers.has(message.userId)) return;
   state.chatMessageIds.add(message.id);
   const chat = $("#chat-window");
   const welcome = $(".chat-welcome", chat);
   if (welcome) welcome.remove();
   const element = document.createElement("article");
   element.className = "chat-message";
+  element.dataset.messageId = message.id;
+  element.dataset.userId = message.userId;
   const time = new Date(message.createdAt);
   element.innerHTML = `<div class="chat-message-top"><strong>${escapeHtml(message.name)}</strong><time>${time.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time></div><p></p>`;
   $("p", element).textContent = message.text;
+  const status = document.createElement("span");
+  status.className = "chat-moderation";
+  status.textContent = message.moderationStatus === "under_review" ? "Reported · under review" : "";
+  status.hidden = !status.textContent;
+  element.append(status);
+  const tools = document.createElement("div");
+  tools.className = "chat-message-tools";
+  const counts = new Map((message.reactions || []).map((reaction) => [reaction.reaction, reaction]));
+  for (const reaction of ["👏", "🔥", "❤️", "😂"]) {
+    const current = counts.get(reaction);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `chat-action${current?.selected ? " selected" : ""}`;
+    button.dataset.reaction = reaction;
+    button.setAttribute("aria-label", `${reaction} reaction, ${current?.count || 0} total`);
+    button.textContent = `${reaction}${current?.count ? ` ${current.count}` : ""}`;
+    button.addEventListener("click", () => void toggleChatReaction(message.id, reaction));
+    tools.append(button);
+  }
+  if (state.user && message.userId !== state.user.id) {
+    const report = document.createElement("button");
+    report.type = "button";
+    report.className = "chat-action";
+    report.textContent = "Report";
+    report.addEventListener("click", () => void reportChatMessage(message.id));
+    const mute = document.createElement("button");
+    mute.type = "button";
+    mute.className = "chat-action";
+    mute.textContent = "Mute fan";
+    mute.addEventListener("click", () => muteFan(message.userId, message.name));
+    tools.append(report, mute);
+  }
+  element.append(tools);
   chat.append(element);
   chat.scrollTop = chat.scrollHeight;
+}
+
+async function toggleChatReaction(messageId, reaction) {
+  if (!state.user) return openAuth();
+  try {
+    const result = await api(`/api/matches/${matchId}/chat/${encodeURIComponent(messageId)}/reactions`, {
+      method: "POST",
+      body: JSON.stringify({ reaction })
+    });
+    updateChatReactions(messageId, result.reactions);
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+function updateChatReactions(messageId, reactions) {
+  const message = $$(".chat-message", $("#chat-window")).find((item) => item.dataset.messageId === messageId);
+  if (!message) return;
+  const byReaction = new Map(reactions.map((reaction) => [reaction.reaction, reaction]));
+  $$(".chat-action[data-reaction]", message).forEach((button) => {
+    const current = byReaction.get(button.dataset.reaction);
+    button.classList.toggle("selected", Boolean(current?.selected));
+    button.textContent = `${button.dataset.reaction}${current?.count ? ` ${current.count}` : ""}`;
+    button.setAttribute("aria-label", `${button.dataset.reaction} reaction, ${current?.count || 0} total`);
+  });
+}
+
+async function reportChatMessage(messageId) {
+  if (!state.user) return openAuth();
+  const reason = window.prompt("Why are you reporting this message?", "Inappropriate content");
+  if (!reason?.trim()) return;
+  try {
+    await api(`/api/matches/${matchId}/chat/${encodeURIComponent(messageId)}/report`, {
+      method: "POST",
+      body: JSON.stringify({ reason: reason.trim() })
+    });
+    const message = $$(".chat-message", $("#chat-window")).find((item) => item.dataset.messageId === messageId);
+    const status = $(".chat-moderation", message);
+    status.textContent = "Reported · under review";
+    status.hidden = false;
+    toast("Report sent to the moderators.");
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+function muteFan(userId, name) {
+  state.mutedUsers.set(userId, name);
+  localStorage.setItem(mutedUsersKey, JSON.stringify([...state.mutedUsers]));
+  $$(".chat-message").filter((message) => message.dataset.userId === userId).forEach((message) => {
+    state.chatMessageIds.delete(message.dataset.messageId);
+    message.remove();
+  });
+  renderMutedUsers();
+  toast(`${name} muted on this device.`);
+}
+
+function renderMutedUsers() {
+  const container = $("#muted-users");
+  container.innerHTML = [...state.mutedUsers].map(([userId, name]) =>
+    `<span class="muted-user">${escapeHtml(name)} <button class="chat-action" type="button" data-unmute="${escapeHtml(userId)}">Unmute</button></span>`
+  ).join("");
+  $$("[data-unmute]", container).forEach((button) => button.addEventListener("click", () => {
+    state.mutedUsers.delete(button.dataset.unmute);
+    localStorage.setItem(mutedUsersKey, JSON.stringify([...state.mutedUsers]));
+    renderMutedUsers();
+    void loadChatHistory();
+  }));
 }
 
 async function loadChatHistory() {
@@ -448,6 +706,70 @@ async function loadChatHistory() {
     messages.forEach(addChatMessage);
   } catch (error) {
     toast(error.message, true);
+  }
+}
+
+function scorecardTable(headers, rows) {
+  return `<div class="scorecard-table-wrap"><table class="scorecard-table"><thead><tr>${headers.map((header) => `<th scope="col">${header}</th>`).join("")}</tr></thead><tbody>${rows.map((row) => `<tr>${row.map((cell) => `<td>${escapeHtml(cell)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+}
+
+function renderScorecard(scorecard) {
+  const content = $("#scorecard-content");
+  if (!scorecard.detailsAvailable) {
+    const innings = scorecard.innings.map((row) => `
+      <article class="scorecard-innings">
+        <div class="scorecard-innings-top"><h3>${escapeHtml(ordinal(row.innings))} innings · ${escapeHtml(row.team)}</h3><strong>${row.runs}/${row.wickets}</strong></div>
+        <p class="scorecard-note">${escapeHtml(row.overs)} overs · CRR ${Number(row.runRate).toFixed(2)}</p>
+      </article>`).join("");
+    content.innerHTML = `<p class="scorecard-unavailable">${escapeHtml(scorecard.unavailableReason)}</p>${innings}`;
+    return;
+  }
+  if (!scorecard.innings.length) {
+    content.innerHTML = '<div class="empty-state">No innings have started yet.</div>';
+    return;
+  }
+  content.innerHTML = scorecard.innings.map((innings) => {
+    const battingRows = innings.batting.map((player) => [
+      `${player.name}${player.dismissed ? " · out" : " · not out"}`,
+      player.runs, player.balls, player.fours, player.sixes, player.strikeRate.toFixed(2)
+    ]);
+    const bowlingRows = innings.bowling.map((player) => [
+      player.name, player.overs, player.maidens, player.runs, player.wickets, player.economy.toFixed(2)
+    ]);
+    const partnerships = innings.partnerships.map((partnership) =>
+      `<li>${partnership.complete ? `Wicket ${partnership.wicket}` : "Current partnership"}: ${partnership.runs} runs from ${partnership.balls} balls${partnership.batters.length ? ` · ${escapeHtml(partnership.batters.join(" & "))}` : ""}</li>`
+    ).join("");
+    const falls = innings.fallOfWickets.map((fall) =>
+      `${fall.wicket}-${fall.score} (${fall.batter}, ${fall.over})`
+    ).join(" · ");
+    const highlights = innings.summary?.highlights?.length
+      ? `<ol class="scorecard-highlights">${innings.summary.highlights.map((highlight) => `<li>${escapeHtml(highlight)}</li>`).join("")}</ol>`
+      : '<p class="scorecard-note">Three innings highlights will appear when this innings ends.</p>';
+    return `<article class="scorecard-innings">
+      <div class="scorecard-innings-top"><h3>${escapeHtml(ordinal(innings.innings))} innings · ${escapeHtml(innings.team)}</h3><strong>${innings.runs}/${innings.wickets}</strong></div>
+      <div class="scorecard-meta"><span>${escapeHtml(innings.overs)} overs</span><span>CRR ${Number(innings.runRate).toFixed(2)}</span><span>Extras ${innings.extras}</span></div>
+      <h4 class="scorecard-section-title">Batting</h4>
+      ${battingRows.length ? scorecardTable(["Batter", "R", "B", "4s", "6s", "SR"], battingRows) : '<p class="scorecard-note">No deliveries recorded.</p>'}
+      <h4 class="scorecard-section-title">Bowling</h4>
+      ${bowlingRows.length ? scorecardTable(["Bowler", "O", "M", "R", "W", "Econ"], bowlingRows) : '<p class="scorecard-note">No bowling figures recorded.</p>'}
+      <h4 class="scorecard-section-title">Partnerships</h4>
+      <ul class="scorecard-highlights">${partnerships || "<li>No partnerships recorded.</li>"}</ul>
+      <h4 class="scorecard-section-title">Fall of wickets</h4>
+      <p class="scorecard-note">${escapeHtml(falls || "No wickets have fallen.")}</p>
+      <h4 class="scorecard-section-title">Innings highlights</h4>
+      ${highlights}
+      ${innings.summary ? `<p class="scorecard-note">Summary source: ${escapeHtml(innings.summary.source)}</p>` : ""}
+    </article>`;
+  }).join("");
+}
+
+async function loadScorecard() {
+  $("#scorecard-content").innerHTML = '<div class="empty-state">Loading innings details…</div>';
+  try {
+    const scorecard = await api(`/api/matches/${matchId}/scorecard`);
+    renderScorecard(scorecard);
+  } catch (error) {
+    $("#scorecard-content").innerHTML = `<div class="empty-state">${escapeHtml(error.message)}</div>`;
   }
 }
 
@@ -799,5 +1121,145 @@ $("#share-button").addEventListener("click", async () => {
   }
 });
 
+$("#match-search").addEventListener("input", (event) => {
+  state.matchSearch = event.currentTarget.value;
+  renderMatchSelector();
+});
+$("#match-select").addEventListener("change", (event) => switchMatch(event.currentTarget.value));
+$("#load-more").addEventListener("click", () => {
+  $("#scorecard-panel").classList.remove("hidden");
+  $("#load-more").setAttribute("aria-expanded", "true");
+  void loadScorecard();
+});
+$("#scorecard-close").addEventListener("click", () => {
+  $("#scorecard-panel").classList.add("hidden");
+  $("#load-more").setAttribute("aria-expanded", "false");
+  $("#load-more").focus();
+});
+$("#muted-users-toggle").addEventListener("click", (event) => {
+  const container = $("#muted-users");
+  const expanded = event.currentTarget.getAttribute("aria-expanded") !== "true";
+  event.currentTarget.setAttribute("aria-expanded", String(expanded));
+  container.classList.toggle("hidden", !expanded);
+  if (expanded) renderMutedUsers();
+});
+
+window.addEventListener("beforeinstallprompt", (event) => {
+  event.preventDefault();
+  state.installPrompt = event;
+  $("#install-app").classList.remove("hidden");
+});
+window.addEventListener("appinstalled", () => {
+  state.installPrompt = null;
+  $("#install-app").classList.add("hidden");
+  toast("PitchSync Live has been installed.");
+});
+$("#install-app").addEventListener("click", async () => {
+  if (!state.installPrompt) return;
+  await state.installPrompt.prompt();
+  await state.installPrompt.userChoice;
+  state.installPrompt = null;
+  $("#install-app").classList.add("hidden");
+});
+
+function decodeApplicationServerKey(key) {
+  const padded = key.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(key.length / 4) * 4, "=");
+  return Uint8Array.from(atob(padded), (character) => character.charCodeAt(0));
+}
+
+function initializePush() {
+  if (!("serviceWorker" in navigator) || !("PushManager" in window) ||
+      !("Notification" in window) || !isSecureContext) return Promise.resolve();
+  if (state.pushInitialization) return state.pushInitialization;
+  state.pushInitialization = (async () => {
+    try {
+      const response = await fetch("/api/push/vapid-public-key");
+      const settings = await response.json();
+      if (!response.ok) throw new Error(settings.error || "Could not load push notification settings.");
+      if (!settings.enabled || !settings.publicKey) return;
+      state.pushEnabled = true;
+      state.pushKey = settings.publicKey;
+      state.serviceWorkerRegistration ||= await navigator.serviceWorker.ready;
+      state.pushSubscription = await state.serviceWorkerRegistration.pushManager.getSubscription();
+      $("#notify-toggle").classList.remove("hidden");
+      $("#notify-toggle").textContent = state.pushSubscription ? "Alerts on" : "Alerts";
+      if (state.pushSubscription && state.user) {
+        await api("/api/push/subscribe", {
+          method: "POST",
+          body: JSON.stringify({ matchId, subscription: state.pushSubscription.toJSON() })
+        });
+      }
+    } catch (error) {
+      console.error("Push notifications could not be initialized:", error.message);
+    }
+  })();
+  return state.pushInitialization.finally(() => { state.pushInitialization = null; });
+}
+
+$("#notify-toggle").addEventListener("click", async () => {
+  if (!state.user) return openAuth();
+  try {
+    state.serviceWorkerRegistration ||= await navigator.serviceWorker.ready;
+    state.pushSubscription = await state.serviceWorkerRegistration.pushManager.getSubscription();
+    if (state.pushSubscription) {
+      await api("/api/push/unsubscribe", {
+        method: "POST",
+        body: JSON.stringify({ endpoint: state.pushSubscription.endpoint })
+      });
+      await state.pushSubscription.unsubscribe();
+      state.pushSubscription = null;
+      $("#notify-toggle").textContent = "Alerts";
+      toast("Match alerts turned off.");
+      return;
+    }
+    const permission = await Notification.requestPermission();
+    if (permission !== "granted") throw new Error("Allow notifications in your browser settings to receive match alerts.");
+    state.pushSubscription = await state.serviceWorkerRegistration.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: decodeApplicationServerKey(state.pushKey)
+    });
+    await api("/api/push/subscribe", {
+      method: "POST",
+      body: JSON.stringify({ matchId, subscription: state.pushSubscription.toJSON() })
+    });
+    $("#notify-toggle").textContent = "Alerts on";
+    toast("Wicket and innings alerts are enabled for this match.");
+  } catch (error) {
+    toast(error.message, true);
+  }
+});
+
+const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+if (!SpeechRecognition) {
+  $("#ask-mic").disabled = true;
+  $("#ask-mic").title = "Voice input is not supported by this browser.";
+} else {
+  $("#ask-mic").addEventListener("click", () => {
+    const recognition = new SpeechRecognition();
+    recognition.lang = navigator.language || "en-US";
+    recognition.interimResults = false;
+    recognition.onresult = (event) => {
+      $("#ask-input").value = event.results[0][0].transcript;
+      $("#ask-input").focus();
+    };
+    recognition.onerror = (event) => toast(`Voice input failed: ${event.error}.`, true);
+    try {
+      recognition.start();
+    } catch (error) {
+      toast(`Voice input could not start: ${error.message}`, true);
+    }
+  });
+}
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/service-worker.js")
+    .then((registration) => {
+      state.serviceWorkerRegistration = registration;
+      return initializePush();
+    })
+    .catch((error) => console.error("Service worker registration failed:", error.message));
+}
+
 renderUser();
+renderMutedUsers();
 openPasswordResetFromHash();

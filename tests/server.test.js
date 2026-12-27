@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
+import * as webPush from "web-push";
 import { createApp } from "../server.js";
 
 let app;
@@ -72,8 +73,18 @@ test("health and auth contract return expected shapes and roles", async () => {
   assert.match(markup, /id="landing-signup"/);
   assert.match(markup, /class="cricket-ball"/);
   assert.match(markup, /<div class="site-shell hidden" id="dashboard">/);
+  assert.match(markup, /id="match-search"/);
+  assert.match(markup, /id="scorecard-panel"/);
   assert.match(markup, /id="auth-confirm-password"/);
   assert.match(markup, /id="forgot-password-link"/);
+  const manifest = await fetch(`${baseUrl}/manifest.webmanifest`);
+  assert.equal(manifest.status, 200);
+  assert.equal((await manifest.json()).display, "standalone");
+  const worker = await fetch(`${baseUrl}/service-worker.js`);
+  assert.equal(worker.status, 200);
+  assert.match(await worker.text(), /addEventListener\("push"/);
+  const pushSettings = await request("/api/push/vapid-public-key");
+  assert.deepEqual(pushSettings.body, { enabled: false, publicKey: null });
 
   const login = await request("/api/auth/login", {
     method: "POST",
@@ -215,6 +226,14 @@ test("balls endpoint returns only later sequence numbers and ask uses recorded f
     recent.body.balls.map((ball) => ball.seq),
     [...recent.body.balls.map((ball) => ball.seq)].sort((a, b) => a - b)
   );
+  const scorecard = await request("/api/matches/demo/scorecard");
+  assert.equal(scorecard.status, 200);
+  assert.equal(scorecard.body.detailsAvailable, true);
+  assert.ok(scorecard.body.innings[0].batting.length > 0);
+  assert.ok(scorecard.body.innings[0].bowling.length > 0);
+  assert.ok(Array.isArray(scorecard.body.innings[0].partnerships));
+  assert.ok(scorecard.body.innings[0].partnerships.every((partnership) => partnership.batters.length <= 2));
+  assert.ok(Array.isArray(scorecard.body.innings[0].fallOfWickets));
 
   const answer = await request("/api/matches/demo/ask", {
     method: "POST",
@@ -257,6 +276,22 @@ test("chat persists fan messages, moderates abuse and enforces rate limits", asy
   assert.equal(history.status, 200);
   assert.equal(history.body.messages.length, 5);
   assert.equal(history.body.messages[0].text, "Great shot 1!");
+  const messageId = history.body.messages[0].id;
+  const reaction = await request(`/api/matches/demo/chat/${messageId}/reactions`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${abusiveFan.token}` },
+    body: JSON.stringify({ reaction: "👏" })
+  });
+  assert.equal(reaction.status, 200);
+  assert.deepEqual(reaction.body.reactions, [{ reaction: "👏", count: 1, selected: true }]);
+  const report = await request(`/api/matches/demo/chat/${messageId}/report`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${abusiveFan.token}` },
+    body: JSON.stringify({ reason: "Inappropriate" })
+  });
+  assert.equal(report.status, 201);
+  const reviewedHistory = await request("/api/matches/demo/chat");
+  assert.equal(reviewedHistory.body.messages[0].moderationStatus, "under_review");
   const limited = await request("/api/matches/demo/chat", {
     method: "POST",
     headers,
@@ -312,6 +347,14 @@ test("CricAPI score snapshots update the real scoreboard without inventing deliv
           matchStarted: true,
           matchEnded: false,
           score: [{ r: 125, w: 2, o: 10.3, inning: "India Inning 1" }]
+        }, {
+          id: "match-upcoming",
+          name: "New Zealand vs Pakistan",
+          matchType: "odi",
+          teams: ["New Zealand", "Pakistan"],
+          matchStarted: false,
+          matchEnded: false,
+          score: []
         }]
       }), { status: 200, headers: { "content-type": "application/json" } });
     }
@@ -334,16 +377,19 @@ test("CricAPI score snapshots update the real scoreboard without inventing deliv
     const url = `http://127.0.0.1:${cricketApp.server.address().port}`;
     const response = await fetch(`${url}/api/matches`);
     const { matches } = await response.json();
-    assert.equal(matches.length, 1);
-    assert.equal(matches[0].status, "live");
-    assert.equal(matches[0].dataMode, "score-snapshot");
-    assert.equal(matches[0].score.runs, 125);
-    assert.equal(matches[0].score.wickets, 2);
-    assert.equal(matches[0].score.legalBalls, 63);
-    assert.equal(matches[0].score.overs, "10.3");
-    assert.equal(matches[0].battingTeam, "India");
+    assert.equal(matches.length, 2);
+    const liveMatch = matches.find((match) => match.status === "live");
+    const upcomingMatch = matches.find((match) => match.status === "upcoming");
+    assert.ok(liveMatch);
+    assert.ok(upcomingMatch);
+    assert.equal(liveMatch.dataMode, "score-snapshot");
+    assert.equal(liveMatch.score.runs, 125);
+    assert.equal(liveMatch.score.wickets, 2);
+    assert.equal(liveMatch.score.legalBalls, 63);
+    assert.equal(liveMatch.score.overs, "10.3");
+    assert.equal(liveMatch.battingTeam, "India");
 
-    const ballsResponse = await fetch(`${url}/api/matches/${matches[0].id}/balls?since=0`);
+    const ballsResponse = await fetch(`${url}/api/matches/${liveMatch.id}/balls?since=0`);
     assert.deepEqual((await ballsResponse.json()).balls, []);
 
     const signup = await fetch(`${url}/api/auth/signup`, {
@@ -352,7 +398,7 @@ test("CricAPI score snapshots update the real scoreboard without inventing deliv
       body: JSON.stringify({ email: "snapshot@example.test", password: "good-password-123", name: "Snapshot Fan" })
     });
     const { token } = await signup.json();
-    const prediction = await fetch(`${url}/api/matches/${matches[0].id}/predictions`, {
+    const prediction = await fetch(`${url}/api/matches/${liveMatch.id}/predictions`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
       body: JSON.stringify({ innings: 1, over: 11, bucket: "6-10" })
@@ -361,5 +407,101 @@ test("CricAPI score snapshots update the real scoreboard without inventing deliv
   } finally {
     await new Promise((resolve) => cricketApp.server.close(resolve));
     await cricketApp.close();
+  }
+});
+
+test("innings completion stores three grounded summary highlights", async () => {
+  const summaryApp = createApp({
+    dbPath: ":memory:",
+    autoSimulator: false,
+    secret: "summary-test-secret"
+  });
+  await summaryApp.ready;
+  try {
+    await summaryApp.db.prepare(`
+      INSERT INTO matches (id, team_a, team_b, status, current_innings, created_at)
+      VALUES ('summary-test', 'India', 'Australia', 'live', 2, ?)
+    `).run(new Date().toISOString());
+    for (let index = 0; index < 119; index += 1) {
+      await summaryApp.db.prepare(`
+        INSERT INTO balls (match_id, innings, over_number, ball_number, batter, bowler, runs, wickets, legal, event, commentary, created_at)
+        VALUES ('summary-test', 2, ?, ?, 'Batter One', 'Bowler One', 1, 0, 1, 'run', '', ?)
+      `).run(Math.floor(index / 6) + 1, index % 6 + 1, new Date().toISOString());
+    }
+    for (let index = 0; index < 20; index += 1) {
+      await summaryApp.simulateBall("summary-test");
+      const match = await summaryApp.db.prepare("SELECT status FROM matches WHERE id = 'summary-test'").get();
+      if (match.status === "completed") break;
+    }
+    const completed = await summaryApp.db.prepare("SELECT status FROM matches WHERE id = 'summary-test'").get();
+    assert.equal(completed.status, "completed");
+    let scorecard;
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      scorecard = await summaryApp.db.prepare(`
+        SELECT highlights_json, source FROM innings_summaries WHERE match_id = 'summary-test' AND innings = 2
+      `).get();
+      if (scorecard) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.ok(scorecard);
+    assert.equal(JSON.parse(scorecard.highlights_json).length, 3);
+    assert.equal(scorecard.source, "scorebook");
+  } finally {
+    await summaryApp.close();
+  }
+});
+
+test("push subscriptions require configured VAPID and a trusted browser endpoint", async () => {
+  const keys = webPush.generateVAPIDKeys();
+  const pushApp = createApp({
+    dbPath: ":memory:",
+    autoSimulator: false,
+    secret: "push-test-secret",
+    vapidPublicKey: keys.publicKey,
+    vapidPrivateKey: keys.privateKey,
+    vapidSubject: "mailto:push@example.test"
+  });
+  await pushApp.ready;
+  await new Promise((resolve) => pushApp.server.listen(0, "127.0.0.1", resolve));
+  const pushUrl = `http://127.0.0.1:${pushApp.server.address().port}`;
+  try {
+    const login = await fetch(`${pushUrl}/api/auth/signup`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "push-fan@example.test", password: "good-password-123", name: "Push Fan" })
+    }).then((response) => response.json());
+    const settings = await fetch(`${pushUrl}/api/push/vapid-public-key`).then((response) => response.json());
+    assert.deepEqual(settings, { enabled: true, publicKey: keys.publicKey });
+    const subscription = {
+      endpoint: "https://fcm.googleapis.com/fcm/send/test-subscription",
+      keys: { p256dh: "browser-public-key", auth: "browser-auth-token" }
+    };
+    const subscribed = await fetch(`${pushUrl}/api/push/subscribe`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${login.token}` },
+      body: JSON.stringify({ matchId: "demo", subscription })
+    });
+    assert.equal(subscribed.status, 201);
+    assert.equal(Number((await pushApp.db.prepare("SELECT COUNT(*) AS count FROM push_subscriptions").get()).count), 1);
+
+    const untrusted = await fetch(`${pushUrl}/api/push/subscribe`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${login.token}` },
+      body: JSON.stringify({
+        matchId: "demo",
+        subscription: { endpoint: "https://example.test/collect", keys: subscription.keys }
+      })
+    });
+    assert.equal(untrusted.status, 400);
+    const unsubscribed = await fetch(`${pushUrl}/api/push/unsubscribe`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${login.token}` },
+      body: JSON.stringify({ endpoint: subscription.endpoint })
+    });
+    assert.equal(unsubscribed.status, 200);
+    assert.equal(Number((await pushApp.db.prepare("SELECT COUNT(*) AS count FROM push_subscriptions").get()).count), 0);
+  } finally {
+    await new Promise((resolve) => pushApp.server.close(resolve));
+    await pushApp.close();
   }
 });

@@ -51,6 +51,14 @@ const schema = `
   );
   CREATE INDEX IF NOT EXISTS balls_match_seq ON balls(match_id, seq);
   CREATE INDEX IF NOT EXISTS balls_innings_over ON balls(match_id, innings, over_number);
+  CREATE TABLE IF NOT EXISTS innings_batting_state (
+    match_id TEXT NOT NULL REFERENCES matches(id),
+    innings INTEGER NOT NULL,
+    striker TEXT NOT NULL,
+    non_striker TEXT NOT NULL,
+    next_batter_index INTEGER NOT NULL,
+    PRIMARY KEY (match_id, innings)
+  );
   CREATE TABLE IF NOT EXISTS predictions (
     id TEXT PRIMARY KEY,
     match_id TEXT NOT NULL REFERENCES matches(id),
@@ -69,6 +77,42 @@ const schema = `
     user_id TEXT NOT NULL REFERENCES users(id),
     user_name TEXT NOT NULL,
     text TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS chat_reactions (
+    message_id TEXT NOT NULL REFERENCES chat_messages(id),
+    user_id TEXT NOT NULL REFERENCES users(id),
+    reaction TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (message_id, user_id, reaction)
+  );
+  CREATE TABLE IF NOT EXISTS chat_reports (
+    id TEXT PRIMARY KEY,
+    message_id TEXT NOT NULL REFERENCES chat_messages(id),
+    reporter_id TEXT NOT NULL REFERENCES users(id),
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (message_id, reporter_id)
+  );
+  CREATE TABLE IF NOT EXISTS chat_moderation_status (
+    message_id TEXT PRIMARY KEY REFERENCES chat_messages(id),
+    status TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS innings_summaries (
+    match_id TEXT NOT NULL REFERENCES matches(id),
+    innings INTEGER NOT NULL,
+    highlights_json TEXT NOT NULL,
+    source TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (match_id, innings)
+  );
+  CREATE TABLE IF NOT EXISTS push_subscriptions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id),
+    match_id TEXT NOT NULL REFERENCES matches(id),
+    endpoint TEXT NOT NULL UNIQUE,
+    subscription_json TEXT NOT NULL,
     created_at TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS external_score_snapshots (

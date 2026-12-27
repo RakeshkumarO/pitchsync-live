@@ -2,11 +2,13 @@
   "name": "pitchsync-live",
   "version": "1.0.0",
   "private": true,
-  "description": "A real-time cricket match centre with live scores, predictions, chat and grounded match Q&A.",
+  "description": "A real-time cricket match centre with scorecards, predictions, fan chat and grounded match Q&A.",
   "type": "module",
   "dependencies": {
     "nodemailer": "^11.4.1",
-    "pg": "^8.16.3"
+    "pg": "^8.16.3",
+    "redis": "^6.4.0",
+    "web-push": "^4.0.0"
   },
   "engines": {
     "node": ">=22.9.0"
