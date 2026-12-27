@@ -7,6 +7,8 @@ let baseUrl;
 let adminToken;
 let fanToken;
 let firstSeq;
+const resetEmails = [];
+let failResetEmail = false;
 
 async function request(path, options = {}) {
   const headers = { "content-type": "application/json", ...options.headers };
@@ -29,7 +31,15 @@ before(async () => {
     autoSimulator: false,
     secret: "test-secret",
     adminEmail: "admin@example.test",
-    adminPassword: "admin-password-123"
+    adminPassword: "admin-password-123",
+    emailTransport: {
+      sendMail: async (message) => {
+        if (failResetEmail) throw Object.assign(new Error("SMTP unavailable"), { code: "EAUTH" });
+        resetEmails.push(message);
+      }
+    },
+    emailFrom: "PitchSync <no-reply@example.test>",
+    appBaseUrl: "https://pitchsync.example.test"
   });
   await app.ready;
   await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
@@ -49,6 +59,8 @@ after(async () => {
 test("health and auth contract return expected shapes and roles", async () => {
   const health = await request("/api/health");
   assert.deepEqual(health.body, { status: "ok" });
+  const storage = await request("/api/health/storage");
+  assert.deepEqual(storage.body, { storage: "sqlite" });
 
   const home = await fetch(`${baseUrl}/`);
   const markup = await home.text();
@@ -60,6 +72,8 @@ test("health and auth contract return expected shapes and roles", async () => {
   assert.match(markup, /id="landing-signup"/);
   assert.match(markup, /class="cricket-ball"/);
   assert.match(markup, /<div class="site-shell hidden" id="dashboard">/);
+  assert.match(markup, /id="auth-confirm-password"/);
+  assert.match(markup, /id="forgot-password-link"/);
 
   const login = await request("/api/auth/login", {
     method: "POST",
@@ -68,6 +82,78 @@ test("health and auth contract return expected shapes and roles", async () => {
   assert.equal(login.status, 200);
   assert.equal(login.body.user.role, "fan");
   assert.equal(typeof login.body.token, "string");
+});
+
+test("password reset emails use single-use tokens and revoke old sessions", async () => {
+  const resetAccount = await signUp("reset-fan@example.test", "Reset Fan");
+  resetEmails.length = 0;
+  const unknownEmail = await request("/api/auth/forgot-password", {
+    method: "POST",
+    body: JSON.stringify({ email: "missing@example.test" })
+  });
+  const knownEmail = await request("/api/auth/forgot-password", {
+    method: "POST",
+    body: JSON.stringify({ email: "RESET-FAN@example.test" })
+  });
+  assert.equal(unknownEmail.status, 202);
+  assert.equal(knownEmail.status, 202);
+  assert.deepEqual(knownEmail.body, unknownEmail.body);
+  assert.equal(resetEmails.length, 1);
+
+  const resetLink = resetEmails[0].text.match(/https:\/\/\S+/)[0];
+  const resetToken = new URL(resetLink).hash.slice(1).replace(/^reset=/, "");
+  assert.ok(resetToken);
+  const storedToken = await app.db.prepare("SELECT token_hash FROM password_reset_tokens WHERE user_id = ?").get(resetAccount.user.id);
+  assert.notEqual(storedToken.token_hash, resetToken);
+
+  const reset = await request("/api/auth/reset-password", {
+    method: "POST",
+    body: JSON.stringify({ token: resetToken, password: "new-good-password-456" })
+  });
+  assert.equal(reset.status, 200);
+
+  const replay = await request("/api/auth/reset-password", {
+    method: "POST",
+    body: JSON.stringify({ token: resetToken, password: "another-good-password-789" })
+  });
+  assert.equal(replay.status, 400);
+
+  const oldSession = await request("/api/matches/demo/ask", {
+    method: "POST",
+    headers: { authorization: `Bearer ${resetAccount.token}` },
+    body: JSON.stringify({ question: "What's the score?" })
+  });
+  assert.equal(oldSession.status, 401);
+
+  const oldPassword = await request("/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ email: "reset-fan@example.test", password: "good-password-123" })
+  });
+  assert.equal(oldPassword.status, 401);
+  const newPassword = await request("/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ email: "reset-fan@example.test", password: "new-good-password-456" })
+  });
+  assert.equal(newPassword.status, 200);
+});
+
+test("password reset reports mail delivery failures and removes unusable tokens", async () => {
+  await signUp("mail-failure@example.test", "Mail Failure");
+  failResetEmail = true;
+  let result;
+  try {
+    result = await request("/api/auth/forgot-password", {
+      method: "POST",
+      body: JSON.stringify({ email: "mail-failure@example.test" })
+    });
+  } finally {
+    failResetEmail = false;
+  }
+  assert.equal(result.status, 502);
+  assert.match(result.body.error, /could not send a reset email/i);
+  const remainingTokens = await app.db.prepare("SELECT token_hash FROM password_reset_tokens WHERE user_id = ?")
+    .all((await app.db.prepare("SELECT id FROM users WHERE email = ?").get("mail-failure@example.test")).id);
+  assert.deepEqual(remainingTokens, []);
 });
 
 test("fans can predict once before an over, and completed predictions score", async () => {

@@ -95,7 +95,7 @@
           <span>Pitch<span class="brand-light">Sync</span><small>LIVE MATCH CENTRE</small></span>
         </a>
         <div class="topbar-right">
-          <div class="live-status"><span class="live-dot"></span><span id="connection-label">CONNECTING</span></div>
+          <div class="live-status" role="status" aria-live="polite"><span class="live-dot"></span><span id="connection-label">CONNECTING</span></div>
           <button class="login-button" id="auth-open" type="button">Sign in <span aria-hidden="true">↗</span></button>
           <div class="user-menu hidden" id="user-menu">
             <span class="user-avatar" id="user-avatar">F</span>
@@ -104,6 +104,7 @@
           </div>
         </div>
       </header>
+      <div class="connection-banner hidden" id="connection-banner" role="status" aria-live="polite"></div>
 
       <main>
         <section class="match-heading">
@@ -268,16 +269,52 @@
       <div class="dialog-kicker"><span class="brand-mark mini-mark" aria-hidden="true"><i></i><i></i><i></i></span> THE FANS' PAVILION</div>
       <h2 id="auth-title">Get in the <em>game.</em></h2>
       <p id="auth-description">Sign in to predict, chat and climb the leaderboard.</p>
-      <div class="auth-switch" role="tablist" aria-label="Account access">
+      <div class="auth-switch" id="auth-switch" role="tablist" aria-label="Account access">
         <button type="button" class="auth-switch-button active" data-auth-mode="login" aria-selected="true">Sign in</button>
         <button type="button" class="auth-switch-button" data-auth-mode="signup" aria-selected="false">Create account</button>
       </div>
       <form id="auth-form">
         <label class="auth-name-field hidden" id="auth-name-field">Your name<input name="name" autocomplete="name" maxlength="60"></label>
         <label>Email address<input name="email" type="email" autocomplete="email" required></label>
-        <label>Password<input name="password" type="password" autocomplete="current-password" minlength="8" required></label>
+        <label>Password
+          <span class="password-entry">
+            <input id="auth-password" name="password" type="password" autocomplete="current-password" minlength="8" aria-label="Password" required>
+            <button class="password-toggle" type="button" data-password-target="auth-password" data-show-label="Show password" data-hide-label="Hide password" aria-label="Show password" aria-pressed="false">Show</button>
+          </span>
+        </label>
+        <label class="auth-confirm-field hidden" id="auth-confirm-field">Confirm password
+          <span class="password-entry">
+            <input id="auth-confirm-password" name="confirmPassword" type="password" autocomplete="new-password" minlength="8" aria-label="Confirm password">
+            <button class="password-toggle" type="button" data-password-target="auth-confirm-password" data-show-label="Show confirmation password" data-hide-label="Hide confirmation password" aria-label="Show confirmation password" aria-pressed="false">Show</button>
+          </span>
+        </label>
         <p class="auth-error hidden" id="auth-error" role="alert"></p>
         <button class="auth-submit" type="submit" id="auth-submit">Sign in <span>→</span></button>
+        <button class="auth-link" id="forgot-password-link" type="button">Forgot password?</button>
+      </form>
+      <form class="auth-utility-form hidden" id="forgot-form">
+        <label>Email address<input name="email" type="email" autocomplete="email" required></label>
+        <p class="auth-feedback hidden" id="forgot-feedback" role="status" aria-live="polite"></p>
+        <button class="auth-submit" type="submit">Send reset link <span>→</span></button>
+        <button class="auth-link" type="button" data-auth-mode="login">Back to sign in</button>
+      </form>
+      <form class="auth-utility-form hidden" id="reset-form">
+        <label>New password
+          <span class="password-entry">
+            <input id="reset-password" name="password" type="password" autocomplete="new-password" minlength="8" aria-label="New password" required>
+            <button class="password-toggle" type="button" data-password-target="reset-password" data-show-label="Show new password" data-hide-label="Hide new password" aria-label="Show new password" aria-pressed="false">Show</button>
+          </span>
+        </label>
+        <label>Confirm new password
+          <span class="password-entry">
+            <input id="reset-confirm-password" name="confirmPassword" type="password" autocomplete="new-password" minlength="8" aria-label="Confirm new password" required>
+            <button class="password-toggle" type="button" data-password-target="reset-confirm-password" data-show-label="Show confirmation password" data-hide-label="Hide confirmation password" aria-label="Show confirmation password" aria-pressed="false">Show</button>
+          </span>
+        </label>
+        <p class="auth-error hidden" id="reset-error" role="alert"></p>
+        <p class="auth-feedback hidden" id="reset-feedback" role="status" aria-live="polite"></p>
+        <button class="auth-submit" type="submit">Update password <span>→</span></button>
+        <button class="auth-link" type="button" data-auth-mode="login">Back to sign in</button>
       </form>
     </dialog>
 

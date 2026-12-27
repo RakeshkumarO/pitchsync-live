@@ -15,6 +15,17 @@ const schema = `
     role TEXT NOT NULL CHECK (role IN ('fan', 'admin')),
     created_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS password_reset_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id),
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS password_reset_user ON password_reset_tokens(user_id);
+  CREATE TABLE IF NOT EXISTS user_auth_versions (
+    user_id TEXT PRIMARY KEY REFERENCES users(id),
+    version INTEGER NOT NULL DEFAULT 0
+  );
   CREATE TABLE IF NOT EXISTS matches (
     id TEXT PRIMARY KEY,
     team_a TEXT NOT NULL,
@@ -89,6 +100,7 @@ function postgresPlaceholders(sql) {
 
 class SQLiteStore {
   constructor(path) {
+    this.kind = "sqlite";
     if (path !== ":memory:") mkdirSync(dirname(resolve(path)), { recursive: true });
     this.connection = new DatabaseSync(path);
     this.connection.exec(`PRAGMA foreign_keys = ON; ${path === ":memory:" ? "" : "PRAGMA journal_mode = WAL;"}`);
@@ -110,6 +122,18 @@ class SQLiteStore {
     };
   }
 
+  async transaction(callback) {
+    this.connection.exec("BEGIN IMMEDIATE");
+    try {
+      const result = await callback(this);
+      this.connection.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.connection.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   async all(sql, values = []) {
     return this.connection.prepare(sql).all(...values);
   }
@@ -129,6 +153,7 @@ class SQLiteStore {
 
 class PostgresStore {
   constructor(connectionString) {
+    this.kind = "postgres";
     this.pool = new Pool({ connectionString });
   }
 
@@ -147,6 +172,34 @@ class PostgresStore {
       all: (...values) => this.all(sql, values),
       run: (...values) => this.run(sql, values)
     };
+  }
+
+  async transaction(callback) {
+    const client = await this.pool.connect();
+    const transactionStore = {
+      prepare: (sql) => ({
+        get: async (...values) => {
+          const result = await client.query(postgresPlaceholders(sql), values);
+          return result.rows[0];
+        },
+        all: async (...values) => {
+          const result = await client.query(postgresPlaceholders(sql), values);
+          return result.rows;
+        },
+        run: (...values) => client.query(postgresPlaceholders(sql), values)
+      })
+    };
+    try {
+      await client.query("BEGIN");
+      const result = await callback(transactionStore);
+      await client.query("COMMIT");
+      return result;
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   async all(sql, values = []) {

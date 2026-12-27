@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import nodemailer from "nodemailer";
 import { createDatabase } from "./database.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -67,9 +68,31 @@ function validatePassword(password) {
   }
 }
 
-function signToken(user, secret) {
+function rateLimit(map, key, limit, windowMs) {
+  const now = Date.now();
+  const recent = (map.get(key) || []).filter((time) => now - time < windowMs);
+  if (map.size > 1024) {
+    for (const [storedKey, times] of map) {
+      if (!times.some((time) => now - time < windowMs)) map.delete(storedKey);
+    }
+  }
+  if (recent.length >= limit) {
+    map.set(key, recent);
+    return false;
+  }
+  recent.push(now);
+  map.set(key, recent);
+  return true;
+}
+
+function affectedRows(result) {
+  return Number(result.changes ?? result.rowCount ?? 0);
+}
+
+function signToken(user, secret, version = 0) {
   const payload = Buffer.from(JSON.stringify({
     sub: user.id,
+    ver: version,
     exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 7
   })).toString("base64url");
   const signature = createHmac("sha256", secret).update(payload).digest("base64url");
@@ -91,7 +114,9 @@ function verifyToken(token, secret) {
   try {
     const decoded = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
     if (!decoded.sub || decoded.exp <= Math.floor(Date.now() / 1000)) return null;
-    return decoded.sub;
+    const version = decoded.ver === undefined ? 0 : decoded.ver;
+    if (!Number.isSafeInteger(version) || version < 0) return null;
+    return { userId: decoded.sub, version };
   } catch {
     return null;
   }
@@ -435,6 +460,15 @@ export function createApp(options = {}) {
   const dbPath = options.dbPath || process.env.DB_PATH || join(here, "data", "krikbuzz.sqlite");
   const databaseUrl = options.databaseUrl ?? process.env.DATABASE_URL;
   const db = createDatabase({ databaseUrl, dbPath });
+  const smtpUrl = options.smtpUrl ?? process.env.SMTP_URL;
+  const emailTransport = options.emailTransport ?? (smtpUrl ? nodemailer.createTransport(smtpUrl) : null);
+  const emailFrom = options.emailFrom ?? process.env.SMTP_FROM ?? "";
+  const configuredBaseUrl = options.appBaseUrl ?? process.env.APP_BASE_URL ?? process.env.RENDER_EXTERNAL_URL ?? "http://localhost:3000";
+  const appBaseUrl = new URL(configuredBaseUrl);
+  if (!["http:", "https:"].includes(appBaseUrl.protocol) || appBaseUrl.username || appBaseUrl.password) {
+    throw new Error("APP_BASE_URL must use HTTP or HTTPS.");
+  }
+  const resetTokenTtlMs = options.resetTokenTtlMs ?? 60 * 60 * 1000;
   const secret = options.secret || process.env.JWT_SECRET || randomBytes(32).toString("hex");
   const geminiKey = options.geminiKey ?? process.env.GEMINI_API_KEY;
   const geminiModel = options.geminiModel || process.env.GEMINI_MODEL || "gemini-2.0-flash";
@@ -447,6 +481,7 @@ export function createApp(options = {}) {
   const adminPassword = options.adminPassword ?? process.env.ADMIN_PASSWORD;
   const clients = new Map();
   const chatTimes = new Map();
+  const resetRequestTimes = new Map();
   const activeSockets = new Set();
   let simulatorTimer;
   let cricketTimer;
@@ -479,8 +514,12 @@ export function createApp(options = {}) {
   async function currentUser(req) {
     const authorization = req.headers.authorization || "";
     const match = authorization.match(/^Bearer\s+(.+)$/i);
-    const userId = match && verifyToken(match[1], secret);
-    return userId ? getUserById(db, userId) : null;
+    const claims = match && verifyToken(match[1], secret);
+    if (!claims) return null;
+    const user = await getUserById(db, claims.userId);
+    if (!user) return null;
+    const authVersion = await db.prepare("SELECT version FROM user_auth_versions WHERE user_id = ?").get(user.id);
+    return Number(authVersion?.version || 0) === claims.version ? user : null;
   }
 
   async function requireUser(req) {
@@ -708,6 +747,83 @@ export function createApp(options = {}) {
       if (req.method === "GET" && path === "/api/health") {
         return json(res, 200, { status: "ok" });
       }
+      if (req.method === "GET" && path === "/api/health/storage") {
+        return json(res, 200, { storage: db.kind });
+      }
+      if (req.method === "POST" && path === "/api/auth/forgot-password") {
+        const body = await readJson(req);
+        const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new HttpError(400, "Enter a valid email address.");
+        if (!emailTransport || !emailFrom) {
+          throw new HttpError(503, "Password reset email is not configured. Please contact the site administrator.");
+        }
+        const forwardedFor = req.headers["x-forwarded-for"];
+        const clientIp = typeof forwardedFor === "string"
+          ? forwardedFor.split(",").at(-1).trim() || req.socket.remoteAddress || "unknown"
+          : req.socket.remoteAddress || "unknown";
+        if (!rateLimit(resetRequestTimes, `ip:${clientIp}`, 20, 15 * 60 * 1000) ||
+            !rateLimit(resetRequestTimes, `email:${email}`, 5, 15 * 60 * 1000)) {
+          throw new HttpError(429, "Too many reset requests. Please wait before trying again.");
+        }
+        await db.prepare("DELETE FROM password_reset_tokens WHERE expires_at <= ?").run(new Date().toISOString());
+        const user = await db.prepare("SELECT id, email FROM users WHERE email = ?").get(email);
+        if (user) {
+          const token = randomBytes(32).toString("base64url");
+          const tokenHash = createHash("sha256").update(token).digest("hex");
+          const createdAt = new Date();
+          const expiresAt = new Date(createdAt.getTime() + resetTokenTtlMs).toISOString();
+          await db.prepare("DELETE FROM password_reset_tokens WHERE user_id = ?").run(user.id);
+          await db.prepare(`
+            INSERT INTO password_reset_tokens (token_hash, user_id, expires_at, created_at)
+            VALUES (?, ?, ?, ?)
+          `).run(tokenHash, user.id, expiresAt, createdAt.toISOString());
+          const resetUrl = new URL("/", appBaseUrl);
+          resetUrl.hash = new URLSearchParams({ reset: token }).toString();
+          try {
+            await emailTransport.sendMail({
+              from: emailFrom,
+              to: user.email,
+              subject: "Reset your PitchSync Live password",
+              text: `Use this secure link to reset your password. It expires in one hour:\n\n${resetUrl.href}\n\nIf you did not request this, you can ignore this email.`
+            });
+          } catch (error) {
+            await db.prepare("DELETE FROM password_reset_tokens WHERE token_hash = ?").run(tokenHash);
+            console.error("Password reset email failed:", error.code || error.name);
+            throw new HttpError(502, "Could not send a reset email. Please try again later.");
+          }
+        }
+        return json(res, 202, { message: "If an account exists for that email, reset instructions have been sent." });
+      }
+      if (req.method === "POST" && path === "/api/auth/reset-password") {
+        const body = await readJson(req);
+        if (typeof body.token !== "string" || body.token.length < 32 || body.token.length > 200) {
+          throw new HttpError(400, "Reset link is invalid or expired.");
+        }
+        validatePassword(body.password);
+        const tokenHash = createHash("sha256").update(body.token).digest("hex");
+        const now = new Date().toISOString();
+        const nextPassword = passwordRecord(body.password);
+        await db.transaction(async (transaction) => {
+          const reset = await transaction.prepare(`
+            SELECT user_id FROM password_reset_tokens
+            WHERE token_hash = ? AND expires_at > ?
+          `).get(tokenHash, now);
+          if (!reset) throw new HttpError(400, "Reset link is invalid or expired.");
+          const consumed = await transaction.prepare(`
+            DELETE FROM password_reset_tokens WHERE token_hash = ? AND expires_at > ?
+          `).run(tokenHash, now);
+          if (!affectedRows(consumed)) throw new HttpError(400, "Reset link is invalid or expired.");
+          await transaction.prepare(`
+            UPDATE users SET password_salt = ?, password_hash = ? WHERE id = ?
+          `).run(nextPassword.salt, nextPassword.hash, reset.user_id);
+          await transaction.prepare(`
+            INSERT INTO user_auth_versions (user_id, version) VALUES (?, 1)
+            ON CONFLICT(user_id) DO UPDATE SET version = version + 1
+          `).run(reset.user_id);
+          await transaction.prepare("DELETE FROM password_reset_tokens WHERE user_id = ?").run(reset.user_id);
+        });
+        return json(res, 200, { status: "password_updated" });
+      }
       if (req.method === "POST" && (path === "/api/auth/signup" || path === "/api/auth/login")) {
         const body = await readJson(req);
         const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
@@ -734,7 +850,11 @@ export function createApp(options = {}) {
           if (!stored || !timingSafeEqual(candidate, expected)) throw new HttpError(401, "Email or password is incorrect.");
           user = safeUser(stored);
         }
-        return json(res, 200, { token: signToken(user, secret), user: safeUser(user) });
+        const authVersion = await db.prepare("SELECT version FROM user_auth_versions WHERE user_id = ?").get(user.id);
+        return json(res, 200, {
+          token: signToken(user, secret, Number(authVersion?.version || 0)),
+          user: safeUser(user)
+        });
       }
       if (req.method === "GET" && path === "/api/matches") {
         return json(res, 200, { matches: await getCurrentMatches() });
@@ -995,7 +1115,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const app = createApp();
   const port = Number(process.env.PORT || 3000);
   app.ready.then(() => {
-    app.server.listen(port, () => console.log(`PitchSync Live running at http://localhost:${port}`));
+    app.server.listen(port, () => {
+      console.log(`PitchSync Live running at http://localhost:${port}`);
+      console.log(`Database backend: ${app.db.kind}`);
+    });
   }).catch((error) => {
     console.error("Application startup failed:", error);
     process.exitCode = 1;

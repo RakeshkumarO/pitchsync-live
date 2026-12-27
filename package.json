@@ -5,6 +5,7 @@
   "description": "A real-time cricket match centre with live scores, predictions, chat and grounded match Q&A.",
   "type": "module",
   "dependencies": {
+    "nodemailer": "^11.4.1",
     "pg": "^8.16.3"
   },
   "engines": {

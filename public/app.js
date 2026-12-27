@@ -10,6 +10,7 @@ const state = {
   refreshInterval: null,
   dashboardActive: false,
   balls: [],
+  lastLiveUpdate: null,
   chatMessageIds: new Set(),
   scoreSnapshotOnly: false,
   noMatchAvailable: false,
@@ -18,6 +19,7 @@ const state = {
   currentOver: 1,
   currentInnings: 1,
   authMode: "login",
+  resetToken: null,
   pendingAssistantQuestion: null,
   assistantBusy: false
 };
@@ -65,10 +67,36 @@ async function api(path, options = {}) {
   return result;
 }
 
-function setConnection(connected) {
+function setConnection(status) {
+  if (status === true) status = "live";
+  else if (status === false) status = navigator.onLine ? "reconnecting" : "offline";
   const label = $("#connection-label");
-  label.textContent = connected ? "LIVE CONNECTION" : "RECONNECTING";
-  label.parentElement.classList.toggle("offline", !connected);
+  const labels = {
+    connecting: "CONNECTING",
+    live: "LIVE CONNECTION",
+    reconnecting: "RECONNECTING",
+    offline: "OFFLINE",
+    "no-match": "NO MATCH",
+    paused: "PAUSED"
+  };
+  label.textContent = labels[status] || labels.reconnecting;
+  label.parentElement.classList.toggle("offline", status !== "live");
+  label.parentElement.classList.toggle("is-offline", status === "offline");
+  const banner = $("#connection-banner");
+  const messages = {
+    connecting: "Connecting to the live match feed…",
+    reconnecting: "Live connection interrupted. Reconnecting…",
+    offline: "You’re offline. The score is from your last update; live updates will resume when you reconnect.",
+    "no-match": "No match is available from the current feed. We’ll check again shortly."
+  };
+  const message = messages[status];
+  banner.classList.toggle("hidden", !message);
+  if (message) {
+    const lastUpdated = state.lastLiveUpdate
+      ? ` Last update: ${new Date(state.lastLiveUpdate).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.`
+      : "";
+    banner.textContent = `${message}${status === "offline" || status === "reconnecting" ? lastUpdated : ""}`;
+  }
 }
 
 function saveSession(token, user) {
@@ -96,7 +124,7 @@ function stopLiveUpdates() {
     state.socket = null;
     socket.close();
   }
-  setConnection(false);
+  setConnection("paused");
 }
 
 function renderUser() {
@@ -255,6 +283,7 @@ function addBall(ball) {
   if (state.balls.some((current) => current.seq === ball.seq)) return;
   const previousInnings = state.currentInnings;
   state.balls.unshift(ball);
+  state.lastLiveUpdate = Date.now();
   state.balls.sort((left, right) => right.seq - left.seq);
   state.balls = state.balls.slice(0, 60);
   renderBallFeed();
@@ -291,7 +320,7 @@ function connectSocket(lastSeq) {
   const socket = new WebSocket(`${protocol}//${location.host}/ws?matchId=${encodeURIComponent(matchId)}&since=${lastSeq}`);
   state.socket = socket;
   socket.addEventListener("open", () => {
-    if (state.socket === socket && isSignedIn()) setConnection(true);
+    if (state.socket === socket && isSignedIn()) setConnection("live");
   });
   socket.addEventListener("message", (event) => {
     if (state.socket === socket && isSignedIn()) handleSocketMessage(event);
@@ -299,10 +328,11 @@ function connectSocket(lastSeq) {
   socket.addEventListener("close", () => {
     if (state.socket !== socket) return;
     state.socket = null;
-    setConnection(false);
+    setConnection(navigator.onLine ? "reconnecting" : "offline");
     clearTimeout(state.socketRetry);
     if (isSignedIn()) {
-      state.socketRetry = setTimeout(() => connectSocket(state.balls[0]?.seq || lastSeq), 1500);
+      const retryDelay = navigator.onLine ? 1500 : 10_000;
+      state.socketRetry = setTimeout(() => connectSocket(state.balls[0]?.seq || lastSeq), retryDelay);
     }
   });
   socket.addEventListener("error", () => socket.close());
@@ -314,7 +344,10 @@ async function refreshMatch() {
     const { matches } = await api("/api/matches");
     if (!isSignedIn()) return;
     const match = matches.find((item) => item.id === matchId);
-    if (match) applyScore(match);
+    if (match) {
+      applyScore(match);
+      state.lastLiveUpdate = Date.now();
+    }
     else if (matches[0] && matches[0].id !== matchId) await loadBalls();
   } catch (error) {
     toast(error.message, true);
@@ -325,6 +358,7 @@ async function loadBalls() {
   if (!isSignedIn()) return;
   clearTimeout(state.loadRetry);
   state.loadRetry = null;
+  setConnection("connecting");
   try {
     const { matches } = await api("/api/matches");
     if (!isSignedIn()) return;
@@ -333,12 +367,13 @@ async function loadBalls() {
       state.balls = [];
       state.scoreSnapshotOnly = false;
       state.noMatchAvailable = true;
+      state.lastLiveUpdate = null;
       renderBallFeed();
       $("#score-value").innerHTML = "—<span>/—</span>";
       $("#overs-value").textContent = "0.0";
       $("#run-rate").textContent = "0.00";
       $("#live-summary").textContent = "No current match is available from the score provider.";
-      setConnection(false);
+      setConnection("no-match");
       state.loadRetry = setTimeout(() => void loadBalls(), 60_000);
       return;
     }
@@ -350,6 +385,7 @@ async function loadBalls() {
         previous.close();
       }
       state.balls = [];
+      state.lastLiveUpdate = null;
       state.selectedBucket = null;
       state.chatMessageIds.clear();
       $("#chat-window").innerHTML = '<div class="chat-welcome">Keep it about the cricket. Be kind, be a fan.</div>';
@@ -359,13 +395,14 @@ async function loadBalls() {
     const { balls } = await api(`/api/matches/${matchId}/balls?since=0`);
     if (!isSignedIn()) return;
     state.balls = balls.sort((a, b) => b.seq - a.seq).slice(0, 60);
+    state.lastLiveUpdate = Date.now();
     renderBallFeed();
     connectSocket(state.balls[0]?.seq || 0);
     void refreshLeaderboard();
     void loadChatHistory();
   } catch (error) {
     if (!isSignedIn()) return;
-    setConnection(false);
+    setConnection(navigator.onLine ? "reconnecting" : "offline");
     toast(error.message, true);
     state.loadRetry = setTimeout(() => void loadBalls(), 2500);
   }
@@ -437,6 +474,11 @@ function closeAssistant(returnFocus = true) {
 
 function setAuthMode(mode) {
   state.authMode = mode;
+  const accountMode = mode === "login" || mode === "signup";
+  $("#auth-switch").classList.toggle("hidden", !accountMode);
+  $("#auth-form").classList.toggle("hidden", !accountMode);
+  $("#forgot-form").classList.toggle("hidden", mode !== "forgot");
+  $("#reset-form").classList.toggle("hidden", mode !== "reset");
   $$(".auth-switch-button").forEach((button) => {
     const active = button.dataset.authMode === mode;
     button.classList.toggle("active", active);
@@ -445,13 +487,36 @@ function setAuthMode(mode) {
   const signup = mode === "signup";
   $("#auth-name-field").classList.toggle("hidden", !signup);
   $("input", $("#auth-name-field")).required = signup;
-  $("input[name=password]", $("#auth-form")).autocomplete = signup ? "new-password" : "current-password";
-  $("#auth-title").innerHTML = signup ? "Join the <em>stands.</em>" : "Get in the <em>game.</em>";
-  $("#auth-description").textContent = signup
-    ? "Create your fan account to predict, chat and climb the leaderboard."
-    : "Sign in to predict, chat and climb the leaderboard.";
-  $("#auth-submit").innerHTML = `${signup ? "Create account" : "Sign in"} <span>→</span>`;
+  $("#auth-confirm-field").classList.toggle("hidden", !signup);
+  $("#auth-confirm-password").required = signup;
+  $("#auth-password").autocomplete = signup ? "new-password" : "current-password";
+  $("#forgot-password-link").classList.toggle("hidden", mode !== "login");
+  const titles = {
+    login: "Get in the <em>game.</em>",
+    signup: "Join the <em>stands.</em>",
+    forgot: "Reset your <em>password.</em>",
+    reset: "Choose a <em>new password.</em>"
+  };
+  const descriptions = {
+    login: "Sign in with the email address you used to create your account.",
+    signup: "Create your fan account to predict, chat and climb the leaderboard.",
+    forgot: "We’ll email a secure, one-time reset link if an account matches.",
+    reset: "Choose a new password for your PitchSync Live account."
+  };
+  $("#auth-title").innerHTML = titles[mode];
+  $("#auth-description").textContent = descriptions[mode];
   $("#auth-error").classList.add("hidden");
+  $("#reset-error").classList.add("hidden");
+  $("#forgot-feedback").classList.add("hidden");
+  $("#forgot-feedback").classList.remove("auth-error");
+  $("#reset-feedback").classList.add("hidden");
+  $$(".password-toggle").forEach((button) => {
+    const input = document.getElementById(button.dataset.passwordTarget);
+    input.type = "password";
+    button.textContent = "Show";
+    button.setAttribute("aria-pressed", "false");
+    button.setAttribute("aria-label", button.dataset.showLabel);
+  });
 }
 
 $("#auth-open").addEventListener("click", () => openAuth());
@@ -461,6 +526,29 @@ $("#landing-watch").addEventListener("click", () => openAuth("signup"));
 $("#logout-button").addEventListener("click", () => signOut());
 $("#assistant-launcher").addEventListener("click", openAssistant);
 $("#assistant-close").addEventListener("click", () => closeAssistant());
+window.addEventListener("offline", () => {
+  if (isSignedIn()) setConnection("offline");
+});
+window.addEventListener("online", () => {
+  if (!isSignedIn()) return;
+  clearTimeout(state.socketRetry);
+  state.socketRetry = null;
+  void loadBalls();
+});
+$$(".password-toggle").forEach((button) => button.addEventListener("click", () => {
+  const input = document.getElementById(button.dataset.passwordTarget);
+  const visible = input.type === "password";
+  input.type = visible ? "text" : "password";
+  button.textContent = visible ? "Hide" : "Show";
+  button.setAttribute("aria-pressed", String(visible));
+  button.setAttribute("aria-label", visible ? button.dataset.hideLabel : button.dataset.showLabel);
+}));
+$("#forgot-password-link").addEventListener("click", () => {
+  $("#forgot-form input[name=email]").value = $("#auth-form input[name=email]").value;
+  setAuthMode("forgot");
+});
+$$("[data-auth-mode='login']").filter((button) => !button.classList.contains("auth-switch-button"))
+  .forEach((button) => button.addEventListener("click", () => setAuthMode("login")));
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && !$("#assistant-panel").hidden && !$("#auth-dialog").open) {
     closeAssistant();
@@ -472,7 +560,15 @@ $("#auth-form").addEventListener("submit", async (event) => {
   const formElement = event.currentTarget;
   const form = new FormData(formElement);
   const payload = { email: form.get("email"), password: form.get("password") };
-  if (state.authMode === "signup") payload.name = form.get("name");
+  if (state.authMode === "signup") {
+    if (payload.password !== form.get("confirmPassword")) {
+      $("#auth-error").textContent = "The passwords do not match.";
+      $("#auth-error").classList.remove("hidden");
+      $("#auth-confirm-password").focus();
+      return;
+    }
+    payload.name = form.get("name");
+  }
   const endpoint = state.authMode === "signup" ? "/api/auth/signup" : "/api/auth/login";
   const submit = $("#auth-submit");
   submit.disabled = true;
@@ -481,6 +577,7 @@ $("#auth-form").addEventListener("submit", async (event) => {
     saveSession(result.token, result.user);
     $("#auth-dialog").close();
     formElement.reset();
+    setAuthMode("login");
     toast(`Welcome to the stands, ${result.user.name}.`);
     await refreshLeaderboard();
     if (state.pendingAssistantQuestion) {
@@ -495,6 +592,76 @@ $("#auth-form").addEventListener("submit", async (event) => {
     submit.disabled = false;
   }
 });
+$("#forgot-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const email = new FormData(form).get("email");
+  const submit = $("button[type=submit]", form);
+  const feedback = $("#forgot-feedback");
+  submit.disabled = true;
+  feedback.classList.add("hidden");
+  feedback.classList.remove("auth-error");
+  try {
+    const result = await api("/api/auth/forgot-password", {
+      method: "POST",
+      body: JSON.stringify({ email }),
+      headers: {}
+    });
+    feedback.textContent = result.message;
+    feedback.classList.remove("hidden");
+  } catch (error) {
+    feedback.textContent = error.message;
+    feedback.classList.remove("hidden");
+    feedback.classList.add("auth-error");
+  } finally {
+    submit.disabled = false;
+  }
+});
+$("#reset-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const values = new FormData(form);
+  if (values.get("password") !== values.get("confirmPassword")) {
+    $("#reset-error").textContent = "The passwords do not match.";
+    $("#reset-error").classList.remove("hidden");
+    $("#reset-confirm-password").focus();
+    return;
+  }
+  if (!state.resetToken) {
+    $("#reset-error").textContent = "This reset link is invalid or expired. Request a new one.";
+    $("#reset-error").classList.remove("hidden");
+    return;
+  }
+  const submit = $("button[type=submit]", form);
+  submit.disabled = true;
+  $("#reset-error").classList.add("hidden");
+  try {
+    await api("/api/auth/reset-password", {
+      method: "POST",
+      body: JSON.stringify({ token: state.resetToken, password: values.get("password") }),
+      headers: {}
+    });
+    state.resetToken = null;
+    signOut(false);
+    $("#auth-dialog").close();
+    form.reset();
+    setAuthMode("login");
+    toast("Password updated. Sign in with your new password.");
+  } catch (error) {
+    $("#reset-error").textContent = error.message;
+    $("#reset-error").classList.remove("hidden");
+  } finally {
+    submit.disabled = false;
+  }
+});
+function openPasswordResetFromHash() {
+  const token = new URLSearchParams(location.hash.slice(1)).get("reset");
+  if (!token) return;
+  state.resetToken = token;
+  history.replaceState(null, "", `${location.pathname}${location.search}`);
+  openAuth("reset");
+}
+window.addEventListener("hashchange", openPasswordResetFromHash);
 
 $$(".fan-tab").forEach((tab) => tab.addEventListener("click", () => {
   $$(".fan-tab").forEach((button) => {
@@ -633,3 +800,4 @@ $("#share-button").addEventListener("click", async () => {
 });
 
 renderUser();
+openPasswordResetFromHash();

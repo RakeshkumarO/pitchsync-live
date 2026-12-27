@@ -26,6 +26,16 @@ npm start
 
 New signups always receive the `fan` role. The configured admin account can use the protected demo-delivery endpoint.
 
+## Password recovery and production storage
+
+Password recovery sends single-use reset links through SMTP. Configure `SMTP_URL`, `SMTP_FROM` and `APP_BASE_URL` as private environment variables locally or in Render. Use an HTTPS public origin for `APP_BASE_URL` in production. Reset links expire after one hour, and a successful reset revokes existing sessions. Without SMTP configuration, the forgot-password form reports that recovery is unavailable rather than pretending an email was sent.
+
+After deploying to Render, check `https://<your-service>/api/health/storage`; it should return `{"storage":"postgres"}`. Render logs also identify the selected backend without printing the connection string. If the endpoint says `sqlite`, set `DATABASE_URL` on the web service and redeploy before relying on account persistence.
+
+Use the Supabase project's managed backup options for PostgreSQL backups; availability and retention depend on the database plan. Enable scheduled backups or point-in-time recovery when offered, and periodically test restoring into a separate database. Do not treat the Render web service filesystem as a backup.
+
+Fan chat is limited to five messages per account per match every ten seconds. This in-memory limit is intended for the current single-instance service; use a shared store such as Redis if deploying multiple instances.
+
 When `CRICKET_API_KEY` is set, the app uses CricAPI's `currentMatches` endpoint instead of the simulator. It fetches a snapshot when the match list is requested if the saved snapshot is stale, and keeps polling at the configured interval (`CRICKET_POLL_INTERVAL_MS`, default 20 minutes) only while a WebSocket viewer is connected. The free score snapshot feed does not provide delivery-by-delivery data, so the live match centre displays score snapshots and disables over predictions in this mode. Keep `.env` private and never commit API keys.
 
 ## Optional Gemini integration
