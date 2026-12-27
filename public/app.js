@@ -6,6 +6,9 @@ const state = {
   user: readStoredUser(),
   socket: null,
   socketRetry: null,
+  loadRetry: null,
+  refreshInterval: null,
+  dashboardActive: false,
   balls: [],
   chatMessageIds: new Set(),
   scoreSnapshotOnly: false,
@@ -14,7 +17,9 @@ const state = {
   selectedBucket: null,
   currentOver: 1,
   currentInnings: 1,
-  authMode: "login"
+  authMode: "login",
+  pendingAssistantQuestion: null,
+  assistantBusy: false
 };
 
 const $ = (selector, scope = document) => scope.querySelector(selector);
@@ -74,22 +79,56 @@ function saveSession(token, user) {
   renderUser();
 }
 
+function isSignedIn() {
+  return Boolean(state.token && state.user);
+}
+
+function stopLiveUpdates() {
+  state.dashboardActive = false;
+  clearTimeout(state.socketRetry);
+  clearTimeout(state.loadRetry);
+  clearInterval(state.refreshInterval);
+  state.socketRetry = null;
+  state.loadRetry = null;
+  state.refreshInterval = null;
+  if (state.socket) {
+    const socket = state.socket;
+    state.socket = null;
+    socket.close();
+  }
+  setConnection(false);
+}
+
 function renderUser() {
-  const signedIn = Boolean(state.token && state.user);
+  const signedIn = isSignedIn();
+  $("#landing-page").classList.toggle("hidden", signedIn);
+  $("#dashboard").classList.toggle("hidden", !signedIn);
+  $("#assistant-launcher").classList.toggle("hidden", !signedIn);
   $("#auth-open").classList.toggle("hidden", signedIn);
   $("#user-menu").classList.toggle("hidden", !signedIn);
   if (signedIn) {
     $("#user-name").textContent = state.user.name;
     $("#user-avatar").textContent = state.user.name.trim().slice(0, 1).toUpperCase();
+  } else {
+    if (!$("#assistant-panel").hidden) closeAssistant(false);
+    if (state.dashboardActive) stopLiveUpdates();
   }
   $("#chat-hint").textContent = signedIn
     ? "Keep it about the cricket · 5 messages / 10 sec"
     : "Sign in to join the conversation · 5 messages / 10 sec";
+  $("#assistant-auth-note").textContent = signedIn
+    ? "Ask anything about the match."
+    : "Sign in once to ask about the match.";
   $("#admin-card").classList.toggle("hidden", state.user?.role !== "admin");
   const predictionMessage = $("#prediction-message");
   if (!state.user) predictionMessage.textContent = "Sign in to make your prediction.";
   else if (!state.selectedBucket) predictionMessage.textContent = "Make your call before the first ball.";
   updatePredictionLock();
+  if (signedIn && !state.dashboardActive) {
+    state.dashboardActive = true;
+    state.refreshInterval = setInterval(() => void refreshMatch(), 60_000);
+    void loadBalls();
+  }
 }
 
 function signOut(showToast = true) {
@@ -242,23 +281,38 @@ function handleSocketMessage(event) {
 }
 
 function connectSocket(lastSeq) {
-  if (state.socket) state.socket.close();
+  if (!isSignedIn()) return;
+  if (state.socket) {
+    const previous = state.socket;
+    state.socket = null;
+    previous.close();
+  }
   const protocol = location.protocol === "https:" ? "wss:" : "ws:";
   const socket = new WebSocket(`${protocol}//${location.host}/ws?matchId=${encodeURIComponent(matchId)}&since=${lastSeq}`);
   state.socket = socket;
-  socket.addEventListener("open", () => setConnection(true));
-  socket.addEventListener("message", handleSocketMessage);
+  socket.addEventListener("open", () => {
+    if (state.socket === socket && isSignedIn()) setConnection(true);
+  });
+  socket.addEventListener("message", (event) => {
+    if (state.socket === socket && isSignedIn()) handleSocketMessage(event);
+  });
   socket.addEventListener("close", () => {
+    if (state.socket !== socket) return;
+    state.socket = null;
     setConnection(false);
     clearTimeout(state.socketRetry);
-    state.socketRetry = setTimeout(() => connectSocket(state.balls[0]?.seq || lastSeq), 1500);
+    if (isSignedIn()) {
+      state.socketRetry = setTimeout(() => connectSocket(state.balls[0]?.seq || lastSeq), 1500);
+    }
   });
   socket.addEventListener("error", () => socket.close());
 }
 
 async function refreshMatch() {
+  if (!isSignedIn()) return;
   try {
     const { matches } = await api("/api/matches");
+    if (!isSignedIn()) return;
     const match = matches.find((item) => item.id === matchId);
     if (match) applyScore(match);
     else if (matches[0] && matches[0].id !== matchId) await loadBalls();
@@ -268,8 +322,12 @@ async function refreshMatch() {
 }
 
 async function loadBalls() {
+  if (!isSignedIn()) return;
+  clearTimeout(state.loadRetry);
+  state.loadRetry = null;
   try {
     const { matches } = await api("/api/matches");
+    if (!isSignedIn()) return;
     const match = matches[0];
     if (!match) {
       state.balls = [];
@@ -281,12 +339,16 @@ async function loadBalls() {
       $("#run-rate").textContent = "0.00";
       $("#live-summary").textContent = "No current match is available from the score provider.";
       setConnection(false);
-      setTimeout(loadBalls, 60_000);
+      state.loadRetry = setTimeout(() => void loadBalls(), 60_000);
       return;
     }
     const changedMatch = match.id !== matchId;
     if (changedMatch) {
-      if (state.socket) state.socket.close();
+      if (state.socket) {
+        const previous = state.socket;
+        state.socket = null;
+        previous.close();
+      }
       state.balls = [];
       state.selectedBucket = null;
       state.chatMessageIds.clear();
@@ -295,15 +357,17 @@ async function loadBalls() {
     }
     applyScore(match);
     const { balls } = await api(`/api/matches/${matchId}/balls?since=0`);
+    if (!isSignedIn()) return;
     state.balls = balls.sort((a, b) => b.seq - a.seq).slice(0, 60);
     renderBallFeed();
     connectSocket(state.balls[0]?.seq || 0);
     void refreshLeaderboard();
     void loadChatHistory();
   } catch (error) {
+    if (!isSignedIn()) return;
     setConnection(false);
     toast(error.message, true);
-    setTimeout(loadBalls, 2500);
+    state.loadRetry = setTimeout(() => void loadBalls(), 2500);
   }
 }
 
@@ -355,6 +419,22 @@ function openAuth(mode = "login") {
   $("#auth-dialog").showModal();
 }
 
+function openAssistant() {
+  const panel = $("#assistant-panel");
+  panel.hidden = false;
+  panel.setAttribute("aria-hidden", "false");
+  $("#assistant-launcher").setAttribute("aria-expanded", "true");
+  $("#ask-input").focus();
+}
+
+function closeAssistant(returnFocus = true) {
+  const panel = $("#assistant-panel");
+  panel.hidden = true;
+  panel.setAttribute("aria-hidden", "true");
+  $("#assistant-launcher").setAttribute("aria-expanded", "false");
+  if (returnFocus) $("#assistant-launcher").focus();
+}
+
 function setAuthMode(mode) {
   state.authMode = mode;
   $$(".auth-switch-button").forEach((button) => {
@@ -375,11 +455,22 @@ function setAuthMode(mode) {
 }
 
 $("#auth-open").addEventListener("click", () => openAuth());
+$("#landing-signin").addEventListener("click", () => openAuth("login"));
+$("#landing-signup").addEventListener("click", () => openAuth("signup"));
+$("#landing-watch").addEventListener("click", () => openAuth("signup"));
 $("#logout-button").addEventListener("click", () => signOut());
+$("#assistant-launcher").addEventListener("click", openAssistant);
+$("#assistant-close").addEventListener("click", () => closeAssistant());
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !$("#assistant-panel").hidden && !$("#auth-dialog").open) {
+    closeAssistant();
+  }
+});
 $$(".auth-switch-button").forEach((button) => button.addEventListener("click", () => setAuthMode(button.dataset.authMode)));
 $("#auth-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const form = new FormData(event.currentTarget);
+  const formElement = event.currentTarget;
+  const form = new FormData(formElement);
   const payload = { email: form.get("email"), password: form.get("password") };
   if (state.authMode === "signup") payload.name = form.get("name");
   const endpoint = state.authMode === "signup" ? "/api/auth/signup" : "/api/auth/login";
@@ -389,9 +480,14 @@ $("#auth-form").addEventListener("submit", async (event) => {
     const result = await api(endpoint, { method: "POST", body: JSON.stringify(payload), headers: {} });
     saveSession(result.token, result.user);
     $("#auth-dialog").close();
-    event.currentTarget.reset();
+    formElement.reset();
     toast(`Welcome to the stands, ${result.user.name}.`);
     await refreshLeaderboard();
+    if (state.pendingAssistantQuestion) {
+      const question = state.pendingAssistantQuestion;
+      state.pendingAssistantQuestion = null;
+      await askQuestion(question);
+    }
   } catch (error) {
     $("#auth-error").textContent = error.message;
     $("#auth-error").classList.remove("hidden");
@@ -461,23 +557,49 @@ $("#chat-form").addEventListener("submit", async (event) => {
   }
 });
 
+function addAssistantMessage(role, text, extraClass = "") {
+  const message = document.createElement("article");
+  message.className = `assistant-message assistant-message--${role}${extraClass ? ` ${extraClass}` : ""}`;
+  const label = document.createElement("span");
+  label.className = "assistant-message-label";
+  label.textContent = role === "user" ? "YOU" : "PITCHSYNC AI";
+  const body = document.createElement("p");
+  body.className = "assistant-message-text";
+  body.textContent = text;
+  message.append(label, body);
+  $("#assistant-messages").append(message);
+  $("#assistant-thread").scrollTop = $("#assistant-thread").scrollHeight;
+  return message;
+}
+
 async function askQuestion(question) {
   if (!state.user) {
+    state.pendingAssistantQuestion = question;
     openAuth();
     return;
   }
-  const answer = $("#ask-answer");
-  answer.textContent = "Checking the scorebook…";
-  answer.classList.remove("hidden");
+  if (state.assistantBusy) return;
+  state.assistantBusy = true;
+  $("#assistant-welcome").hidden = true;
+  const submit = $("#assistant-send");
+  submit.disabled = true;
+  addAssistantMessage("user", question);
+  const answer = addAssistantMessage("assistant", "Checking the scorebook…", "is-loading");
   try {
     const result = await api(`/api/matches/${matchId}/ask`, {
       method: "POST",
       body: JSON.stringify({ question })
     });
-    answer.textContent = result.answer;
+    $(".assistant-message-text", answer).textContent = result.answer;
+    answer.classList.remove("is-loading");
   } catch (error) {
-    answer.textContent = error.message;
-    answer.classList.add("error");
+    $(".assistant-message-text", answer).textContent = error.message;
+    answer.classList.remove("is-loading");
+    answer.classList.add("is-error");
+  } finally {
+    state.assistantBusy = false;
+    submit.disabled = false;
+    $("#ask-input").focus();
   }
 }
 
@@ -489,10 +611,8 @@ $("#ask-form").addEventListener("submit", async (event) => {
   await askQuestion(question);
   input.value = "";
 });
-$$(".suggestion").forEach((button) => button.addEventListener("click", () => {
-  const question = button.textContent.replace("↗", "").trim();
-  $("#ask-input").value = question;
-  void askQuestion(question);
+$$(".assistant-suggestion").forEach((button) => button.addEventListener("click", () => {
+  void askQuestion(button.dataset.question);
 }));
 
 $("#simulate-button").addEventListener("click", async () => {
@@ -513,5 +633,3 @@ $("#share-button").addEventListener("click", async () => {
 });
 
 renderUser();
-void loadBalls();
-setInterval(() => void refreshMatch(), 60_000);

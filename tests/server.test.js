@@ -55,6 +55,11 @@ test("health and auth contract return expected shapes and roles", async () => {
   assert.equal(home.status, 200);
   assert.match(markup, /<title>PitchSync Live — Match Centre<\/title>/);
   assert.doesNotMatch(markup, /Krikbuzz/i);
+  assert.match(markup, /id="landing-page"/);
+  assert.match(markup, /id="landing-signin"/);
+  assert.match(markup, /id="landing-signup"/);
+  assert.match(markup, /class="cricket-ball"/);
+  assert.match(markup, /<div class="site-shell hidden" id="dashboard">/);
 
   const login = await request("/api/auth/login", {
     method: "POST",

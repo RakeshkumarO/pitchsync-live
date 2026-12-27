@@ -12,6 +12,8 @@ npm start
 
 Open <http://localhost:3000>. The `demo` match starts automatically and simulates a delivery every two seconds. Match state is stored in `data/krikbuzz.sqlite` by default; set `DB_PATH` to choose another SQLite file.
 
+Visitors see the public landing page first. Sign in or create a fan account to open the match centre; signing out returns to the landing page.
+
 For persistent hosted storage, set `DATABASE_URL` to a PostgreSQL connection string (for example, a Supabase pooler connection string). When `DATABASE_URL` is set, the app uses PostgreSQL; otherwise it uses SQLite. Configure `DATABASE_URL` as a private environment variable in the host and never commit it. On Render, use a PostgreSQL service with a persistent database rather than relying on the web service's local filesystem.
 
 Set `JWT_SECRET` to a long, private value for stable signed-in sessions across restarts. Configure an administrator when starting the server:

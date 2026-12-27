@@ -12,7 +12,83 @@
     <link rel="stylesheet" href="/style.css">
   </head>
   <body>
-    <div class="site-shell">
+    <div class="landing-page" id="landing-page">
+      <header class="landing-nav">
+        <a class="landing-brand" href="/" aria-label="PitchSync Live home">
+          <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span>Pitch<span>Sync</span><small>LIVE MATCH CENTRE</small></span>
+        </a>
+        <nav class="landing-nav-links" aria-label="Main navigation">
+          <a href="#landing-features">The experience</a>
+          <a href="#landing-live">Inside the match</a>
+        </nav>
+        <div class="landing-nav-actions">
+          <button class="landing-signin" id="landing-signin" type="button">Sign in</button>
+          <button class="landing-signup" id="landing-signup" type="button">Join the crowd <span aria-hidden="true">↗</span></button>
+        </div>
+      </header>
+
+      <main class="landing-main">
+        <section class="landing-hero" id="landing-live">
+          <div class="landing-copy">
+            <div class="landing-eyebrow"><span class="live-dot"></span> THE GAME, AS IT HAPPENS</div>
+            <h1>Feel every<br>ball. <em>Live.</em></h1>
+            <p class="landing-lede">The match is more than a score. Follow every delivery, make your call, and feel the crowd move with you.</p>
+            <div class="landing-actions">
+              <button class="landing-cta" id="landing-watch" type="button">Enter the match centre <span aria-hidden="true">→</span></button>
+              <span class="landing-action-note">Free to join · Made for match day</span>
+            </div>
+            <div class="landing-proof">
+              <span class="proof-mark" aria-hidden="true">●</span>
+              <span><strong>Ball by ball</strong><small>Never miss the moment</small></span>
+              <i></i>
+              <span><strong>Fan powered</strong><small>Your call counts too</small></span>
+            </div>
+          </div>
+
+          <div class="landing-scene" aria-label="A three-dimensional cricket ball floating over a live match scorecard">
+            <div class="scene-halo scene-halo--one"></div>
+            <div class="scene-halo scene-halo--two"></div>
+            <div class="scene-pitch"><span></span></div>
+            <div class="scene-label scene-label--top"><i></i> MATCH DAY / ALWAYS ON</div>
+            <div class="preview-card">
+              <div class="preview-card-top"><span><i></i> LIVE CENTRE</span><span>01 / 24</span></div>
+              <div class="preview-versus"><span>THE NEXT BALL</span><b>IS YOURS TO CALL.</b></div>
+              <div class="preview-card-bottom"><span>FOLLOW THE FEED</span><span>MAKE A PREDICTION <b>↗</b></span></div>
+            </div>
+            <div class="cricket-ball" aria-hidden="true"><span></span></div>
+            <div class="scene-label scene-label--side"><span>DELIVERY<br>BY DELIVERY</span><i>✳</i></div>
+            <div class="scene-coordinate">22° 34' 12.0" N<br>THE FRONT ROW</div>
+          </div>
+        </section>
+
+        <section class="landing-features" id="landing-features" aria-label="Match centre features">
+          <div class="landing-feature">
+            <span class="feature-index">01</span>
+            <div><h2>Every ball, in the moment.</h2><p>A live score and delivery feed that keeps pace with the pitch.</p></div>
+            <span class="feature-arrow" aria-hidden="true">↗</span>
+          </div>
+          <div class="landing-feature">
+            <span class="feature-index">02</span>
+            <div><h2>Call the next over.</h2><p>Predict the runs, back your instinct, and climb the fan leaderboard.</p></div>
+            <span class="feature-arrow" aria-hidden="true">↗</span>
+          </div>
+          <div class="landing-feature">
+            <span class="feature-index">03</span>
+            <div><h2>Talk cricket. Ask anything.</h2><p>Join the stands or ask the match assistant for a grounded answer.</p></div>
+            <span class="feature-arrow" aria-hidden="true">↗</span>
+          </div>
+        </section>
+      </main>
+
+      <footer class="landing-footer">
+        <a class="footer-brand" href="/">Pitch<span>Sync</span> Live</a>
+        <span>THE GAME NEVER STANDS STILL.</span>
+        <span>YOUR FRONT ROW STARTS HERE <i>●</i></span>
+      </footer>
+    </div>
+
+    <div class="site-shell hidden" id="dashboard">
       <header class="topbar">
         <a class="brand" href="/" aria-label="PitchSync Live home">
           <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
@@ -120,24 +196,6 @@
           </div>
 
           <aside class="side-column">
-            <section class="ask-card">
-              <div class="ask-card-top"><span class="ask-spark" aria-hidden="true">✳</span><span class="section-index">MATCH INTELLIGENCE</span><span class="ai-badge">AI</span></div>
-              <h2>Ask the<br><em>match.</em></h2>
-              <p>Answers from what’s happened on the pitch. Nothing made up.</p>
-              <div class="suggested-questions">
-                <button class="suggestion" type="button">Who’s the top scorer? <span>↗</span></button>
-                <button class="suggestion" type="button">What’s the score? <span>↗</span></button>
-                <button class="suggestion" type="button">What happened last ball? <span>↗</span></button>
-              </div>
-              <form class="ask-form" id="ask-form">
-                <label class="sr-only" for="ask-input">Ask a question about the match</label>
-                <input id="ask-input" name="question" maxlength="300" placeholder="Ask anything about this match…" autocomplete="off">
-                <button type="submit" aria-label="Ask the match">→</button>
-              </form>
-              <div class="ask-answer hidden" id="ask-answer" role="status"></div>
-              <div class="ask-footnote"><span>✳</span> GROUNDED IN LIVE MATCH DATA</div>
-            </section>
-
             <section class="match-note">
               <span class="section-index">THE LONG GAME</span>
               <p>Every delivery. Every voice. <em>All in one place.</em></p>
@@ -160,6 +218,50 @@
         <span>DEMO MATCH <span class="footer-dot">●</span> ALWAYS LIVE</span>
       </footer>
     </div>
+
+    <button class="assistant-launcher hidden" id="assistant-launcher" type="button"
+      aria-label="Open the PitchSync match assistant" aria-controls="assistant-panel" aria-expanded="false">
+      <span class="ai-orb" aria-hidden="true"><i></i><i></i></span>
+      <span class="assistant-launcher-label">ASK AI</span>
+    </button>
+    <aside class="assistant-panel" id="assistant-panel" role="dialog" aria-modal="false"
+      aria-labelledby="assistant-title" aria-hidden="true" hidden>
+      <header class="assistant-header">
+        <div class="assistant-header-brand">
+          <span class="assistant-header-orb ai-orb" aria-hidden="true"><i></i><i></i></span>
+          <div><span class="assistant-kicker">MATCH INTELLIGENCE</span><h2 id="assistant-title">PitchSync <em>AI</em></h2></div>
+        </div>
+        <button class="assistant-close" id="assistant-close" type="button" aria-label="Close assistant">×</button>
+      </header>
+      <div class="assistant-intro">
+        <div class="assistant-intro-copy">
+          <span class="assistant-greeting">Hello!</span>
+          <h3>Your match-day<br><em>co-pilot.</em></h3>
+          <p>Ask about the game. Answers grounded in what’s happened on the pitch.</p>
+        </div>
+        <span class="assistant-hero-orb ai-orb" aria-hidden="true"><i></i><i></i></span>
+      </div>
+      <div class="assistant-thread" id="assistant-thread">
+        <div class="assistant-welcome" id="assistant-welcome">
+          <span class="assistant-thread-label">TRY ASKING</span>
+          <div class="assistant-suggestions">
+            <button class="assistant-suggestion" type="button" data-question="Who’s the top scorer?">Who’s the top scorer? <span>↗</span></button>
+            <button class="assistant-suggestion" type="button" data-question="What’s the score?">What’s the score? <span>↗</span></button>
+            <button class="assistant-suggestion" type="button" data-question="What happened last ball?">What happened last ball? <span>↗</span></button>
+          </div>
+        </div>
+        <div class="assistant-messages" id="assistant-messages" aria-live="polite"></div>
+      </div>
+      <form class="assistant-form" id="ask-form">
+        <label class="sr-only" for="ask-input">Ask a question about the match</label>
+        <input id="ask-input" name="question" maxlength="300" placeholder="Ask anything about this match…" autocomplete="off">
+        <button id="assistant-send" type="submit" aria-label="Send question"><span aria-hidden="true">↑</span></button>
+      </form>
+      <div class="assistant-footer">
+        <span id="assistant-auth-note">Sign in to ask about the match.</span>
+        <span><i></i> LIVE MATCH DATA</span>
+      </div>
+    </aside>
 
     <dialog class="auth-dialog" id="auth-dialog" aria-labelledby="auth-title">
       <form method="dialog" class="dialog-close-wrap"><button class="dialog-close" aria-label="Close sign in">×</button></form>
