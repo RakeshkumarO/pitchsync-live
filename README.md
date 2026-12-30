@@ -2,6 +2,11 @@
 
 A live cricket match centre with a reconnectable WebSocket ball feed, multi-match selection, a full demo scorecard, fan predictions, moderated chat and data-grounded match Q&A.
 
+
+Live Link  ::    https://pitchsync-live.onrender.com/
+
+
+
 ## Run locally
 
 Requires Node.js 22.9 or newer. `npm install` installs the PostgreSQL, Redis and Web Push integrations; local development uses Node's built-in SQLite module. `npm start` automatically loads settings from a local `.env` file.
